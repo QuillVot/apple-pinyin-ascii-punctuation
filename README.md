@@ -83,7 +83,18 @@ These checks do not establish that real applications accept the replacement even
 
 ## Permissions and service
 
-Grant PinyinASCII permission in System Settings → Privacy & Security → Accessibility, or the corresponding **Device Control and Data Access** page on macOS 27. Select the App from your Home Manager applications directory or the build output. The process waits for permission and reconnects after permission is granted. Builds use an ad-hoc signature; changing the code may require authorization again.
+Grant PinyinASCII permission in System Settings → Privacy & Security → Accessibility, or the corresponding **Device Control and Data Access** page on macOS 27. The service reconnects automatically after permission is granted.
+
+For a stable signing identity across rebuilds, add this alongside `enable = true` in your Home Manager configuration:
+
+```nix
+services.apple-pinyin-ascii-punctuation.localSigning = true;
+```
+
+- **Enabled:** Select `~/Applications/PinyinASCII.app`. Both launchd and the CLI use this copy. Authorize it once when switching from the ad-hoc build. First activation creates a ten-year, self-signed code signing identity named `PinyinASCII Local Signing` in the login keychain on each Mac. Allow `codesign` to use it if prompted. The imported key is non-exportable and never enters the Nix store. No system trust change is needed.
+- **Disabled (default):** Select the app in your Home Manager applications directory or build output. The ad-hoc signature can change on rebuild. Standalone `nix build` does not access your keychain.
+
+Activation reuses the existing app only if its identifier, signing certificate and build source match. It verifies the replacement before installing it. If installation fails, it attempts to restore the previous app. If restoration fails, the log reports the retained `old.app` path. Check `codesign -dr - ~/Applications/PinyinASCII.app` for an identifier and `certificate leaf` instead of a bare `cdhash`. Replacing the certificate may require fresh authorization. Disabling the option leaves the local app and keychain identity in place.
 
 The Home Manager launchd label is `org.nix-community.home.pinyin-ascii`. Its log is `~/Library/Logs/pinyin-ascii.log` and contains lifecycle messages, not typed text.
 

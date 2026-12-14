@@ -83,7 +83,18 @@ nix flake check --all-systems --no-build --no-write-lock-file
 
 ## 权限与服务
 
-在“系统设置 → 隐私与安全性 → 辅助功能”，或 macOS 27 对应的“设备控制和数据访问”页面中，为 PinyinASCII 授权。可从 Home Manager 应用目录或构建输出中选择 App。程序等待授权，授权后自动重新连接。构建使用 ad-hoc 签名，代码变化后可能需要重新授权。
+在“系统设置 → 隐私与安全性 → 辅助功能”，或 macOS 27 对应的“设备控制和数据访问”页面中，为 PinyinASCII 授权。授权后程序自动重新连接。
+
+如需在重新构建后沿用签名身份，在 Home Manager 中启用服务的同时添加：
+
+```nix
+services.apple-pinyin-ascii-punctuation.localSigning = true;
+```
+
+- **开启时**：选择 `~/Applications/PinyinASCII.app`。后台服务和命令行均使用此副本。从临时签名切换后需重新授权一次。首次激活会在每台 Mac 的登录钥匙串创建有效期十年的专用自签名身份 `PinyinASCII Local Signing`。若弹出提示，确认请求方为 `codesign` 后允许。私钥导入后不可导出，不进入 Nix store，无需修改系统信任。
+- **关闭时（默认）**：从 Home Manager 应用目录或构建输出中选择 App。临时签名可能随构建变化。单独执行 `nix build` 不访问钥匙串。
+
+启用本地签名后，仅当应用标识、签名证书和构建来源均匹配时才复用现有副本。新版通过签名验证后才会替换旧版。若替换失败，脚本会尝试恢复旧版；若恢复也失败，原副本保留在日志提示的 `old.app` 路径。运行 `codesign -dr - ~/Applications/PinyinASCII.app` 应看到应用标识和 `certificate leaf`，而不只是 `cdhash`。更换证书可能需要重新授权。关闭选项不会自动删除独立副本和钥匙串身份。
 
 Home Manager 的 launchd label 为 `org.nix-community.home.pinyin-ascii`。日志位于 `~/Library/Logs/pinyin-ascii.log`，仅包含生命周期消息，不记录输入正文。
 

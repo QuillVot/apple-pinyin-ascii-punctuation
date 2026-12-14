@@ -14,6 +14,104 @@
 }:
 let
   cfg = config.services.apple-pinyin-ascii-punctuation;
+  sourceApp = "${cfg.package}/Applications/PinyinASCII.app";
+  signedApp = "${config.home.homeDirectory}/Applications/PinyinASCII.app";
+  runtimeApp = if cfg.localSigning then signedApp else sourceApp;
+  executable = "${runtimeApp}/Contents/MacOS/pinyin-ascii";
+  launcher = pkgs.writeShellScriptBin "pinyin-ascii" ''
+    exec ${lib.escapeShellArg executable} "$@"
+  '';
+
+  # 仅在登录用户的激活阶段签名；构建沙箱和 Nix store 不接触私钥。
+  installSigned = pkgs.writeShellScript "install-pinyin-ascii" ''
+    set -euo pipefail
+    umask 077
+    identity='PinyinASCII Local Signing'
+    keychain="$HOME/Library/Keychains/login.keychain-db"
+    sourceApp=${lib.escapeShellArg sourceApp}
+    target=${lib.escapeShellArg signedApp}
+    marker=Contents/Resources/nix-source
+    identifier='identifier "org.nixconfig.pinyin-ascii"'
+
+    ensure_signing_identity() {
+      if ! /usr/bin/security find-certificate -c "$identity" "$keychain" >/dev/null 2>&1; then
+        /bin/cat > "$work/openssl.cnf" <<EOF
+    [req]
+    prompt = no
+    distinguished_name = dn
+    x509_extensions = signing
+    [dn]
+    CN = $identity
+    [signing]
+    basicConstraints = critical,CA:false
+    keyUsage = critical,digitalSignature
+    extendedKeyUsage = critical,codeSigning
+    EOF
+        /usr/bin/openssl req -new -x509 -newkey rsa:3072 -nodes -sha256 -days 3650 \
+          -config "$work/openssl.cnf" -keyout "$work/key" -out "$work/cert"
+        /bin/cat "$work/key" "$work/cert" > "$work/signing.pem"
+        /usr/bin/security import "$work/signing.pem" -f pemseq -k "$keychain" \
+          -x -T /usr/bin/codesign
+        /bin/rm "$work/key" "$work/signing.pem"
+      fi
+
+      # 自签名身份不在系统信任链中；按完整名称选取唯一证书和私钥对。
+      fingerprint=$(/usr/bin/security find-identity -p codesigning "$keychain" |
+        /usr/bin/awk -v name="\"$identity\"" 'index($0, name) {print $2}')
+      if [[ ! "$fingerprint" =~ ^[[:xdigit:]]{40}$ ]]; then
+        echo "Expected one code signing identity: $identity" >&2
+        exit 1
+      fi
+      requirement="$identifier and certificate leaf = H\"$fingerprint\""
+    }
+
+    sign_application() {
+      /usr/bin/ditto "$sourceApp" "$app"
+      /bin/chmod -R u+w "$app"
+      printf '%s\n' "$sourceApp" > "$app/$marker"
+      /usr/bin/codesign --force --timestamp=none --sign "$fingerprint" \
+        --keychain "$keychain" "$app"
+      /usr/bin/codesign --verify --strict -R="$requirement" "$app"
+    }
+
+    cleanup() {
+      # 恢复失败时保留整个工作目录，避免清理掉唯一的旧副本。
+      if [ -d "$backup" ] && [ "$installed" = no ]; then
+        if [ -e "$target" ] || ! /bin/mv "$backup" "$target"; then
+          echo "PinyinASCII backup retained at $backup" >&2
+          return 1
+        fi
+      fi
+      /bin/rm -rf "$work"
+    }
+
+    install_application() {
+      if [ -e "$target" ]; then
+        /usr/bin/codesign --verify --strict -R="$identifier" "$target"
+        if [ -f "$target/$marker" ] && [ "$(/bin/cat "$target/$marker")" = "$sourceApp" ] &&
+          /usr/bin/codesign --verify --strict -R="$requirement" "$target"; then
+          return
+        fi
+      fi
+
+      sign_application
+      if [ -e "$target" ]; then
+        /bin/mv "$target" "$backup"
+      fi
+      /bin/mv "$app" "$target"
+      installed=yes
+    }
+
+    /bin/mkdir -p "$HOME/Applications"
+    work=$(/usr/bin/mktemp -d "$HOME/Applications/.pinyin-ascii.XXXXXXXX")
+    app="$work/PinyinASCII.app"
+    backup="$work/old.app"
+    installed=no
+    trap cleanup EXIT
+    ensure_signing_identity
+    install_application
+  '';
+
   # 完整许可随单个模块、生成的 C 源码和 App 一起分发，不改变导入方仓库的许可。
   licenseText = ''
     MIT License
@@ -321,6 +419,7 @@ in
   # 仅导入模块没有运行副作用；调用方显式 enable。package 可单独构建或 overrideAttrs。
   options.services.apple-pinyin-ascii-punctuation = {
     enable = lib.mkEnableOption "Apple 拼音原生半角标点与全局 ASCII 补充转换";
+    localSigning = lib.mkEnableOption "使用登录钥匙串中的专用身份签名并运行 PinyinASCII";
     package = lib.mkOption {
       type = lib.types.package;
       default = helper;
@@ -339,7 +438,12 @@ in
         lib.platforms.darwin
       )
     ];
-    home.packages = [ cfg.package ];
+    home.packages = [ (if cfg.localSigning then launcher else cfg.package) ];
+    home.activation.signPinyinASCII = lib.mkIf cfg.localSigning (
+      lib.hm.dag.entryBetween [ "setupLaunchAgents" ] [ "writeBoundary" ] ''
+        run ${installSigned}
+      ''
+    );
     # 使用当前 Home Manager 的原生选项，只合并这一项，不接管其他拼音偏好。
     targets.darwin.defaults."com.apple.inputmethod.CoreChineseEngineFramework".usesHalfwidthPunctuation =
       true;
@@ -347,9 +451,11 @@ in
     launchd.agents.pinyin-ascii = {
       enable = true;
       config = {
-        ProgramArguments = [
-          "${cfg.package}/Applications/PinyinASCII.app/Contents/MacOS/pinyin-ascii"
-        ];
+        # 固定运行路径后，仍让构建变化触发 plist 更新和服务重载（兼容 HM 26.05）。
+        EnvironmentVariables = lib.mkIf cfg.localSigning {
+          PINYIN_ASCII_BUILD = toString cfg.package;
+        };
+        ProgramArguments = [ executable ];
         RunAtLoad = true;
         KeepAlive = true;
         ThrottleInterval = 10;
