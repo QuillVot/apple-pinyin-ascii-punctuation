@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 PinyinASCII contributors
 #
-# Home Manager 模块：Apple 拼音原生半角标点 + 全局 ANSI 键位补充转换。
+# Home Manager 模块：Apple 拼音原生半角标点 + 简体拼音 ANSI 键位补充转换。
 # 用法：imports = [ ./apple-pinyin-ascii-punctuation.nix ];
 #       services.apple-pinyin-ascii-punctuation.enable = true;
-# 需要 macOS 的辅助功能授权；不读取正文、组词范围或输入源。
+# 需要 macOS 的辅助功能授权；仅检查输入源，不读取正文或组词范围。
 # 普通 []-= 始终原样通过；按美式物理键位补充原生遗漏的符号。
 {
   config,
@@ -136,7 +136,7 @@ let
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
   '';
-  # Apple 原生半角处理逗号、句号、括号等；这里只补它遗漏的 11 个字符。
+  # Apple 原生半角处理逗号、句号、括号等；这里只补它遗漏的 10 个字符。
   # 每项依次为普通、Shift 字符，空格表示原样通过；普通数字和 []-= 不拦截。
   keyMap = {
     ANSI_4 = " $";
@@ -148,7 +148,7 @@ let
     ANSI_Quote = "'\"";
     ANSI_Comma = " <";
     ANSI_Period = " >";
-    ANSI_Grave = "` ";
+    # 反引号保留原始事件，避免干扰 Telegram 代码块输入。
   };
   source = pkgs.writeText "pinyin-ascii.c" ''
     /*
@@ -180,10 +180,9 @@ let
     /* 使用独立私有事件源，而不是复制原事件的路由及输入法元数据。
        保留物理键码供 Apple 拼音解释分音；ASCII 字符已确定，清除 Shift 等修饰。
        该路径参考 Tail Input；定向合成输入与实体键盘仍需分别验证。 */
-    static CGEventRef eventWithSymbol(CGEventRef original, UniChar value) {
+    static CGEventRef eventWithSymbol(CGEventRef original, CGKeyCode key, UniChar value) {
       CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
       if (!source) return NULL;
-      CGKeyCode key = (CGKeyCode)CGEventGetIntegerValueField(original, kCGKeyboardEventKeycode);
       CGEventRef result = CGEventCreateKeyboardEvent(source, key, true);
       CFRelease(source);
       if (result) {
@@ -197,6 +196,26 @@ let
     }
 
     static CFMachPortRef eventTap;
+    /* 输入源通知与按键回调在主运行循环处理，避免逐键查询输入法。 */
+    static bool pinyinActive;
+
+    static void selectInputSource(CFStringRef sourceID) {
+      pinyinActive = sourceID && CFEqual(sourceID, CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+    }
+
+    #ifndef TEST
+    static void updateEventTap(CFRunLoopTimerRef timer, void *context);
+
+    static void refreshInputSource(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                                   const void *object, CFDictionaryRef info) {
+      (void)center;
+      (void)observer;
+      (void)name;
+      (void)object;
+      (void)info;
+      updateEventTap(NULL, NULL);
+    }
+    #endif
 
     /* 只替换按下事件；所有抬键、候选翻页键和快捷键直接返回原对象。
        Quartz 接管新事件的所有权；创建失败则放行，不重发事件、不维护配对状态。 */
@@ -205,25 +224,25 @@ let
       (void)proxy;
       (void)context;
       if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (eventTap && CFMachPortIsValid(eventTap) && AXIsProcessTrusted())
+        if (pinyinActive && eventTap && CFMachPortIsValid(eventTap) && AXIsProcessTrusted())
           CGEventTapEnable(eventTap, true);
         return event;
       }
-      if (type != kCGEventKeyDown) return event;
-      UniChar value = asciiSymbol(
-        (unsigned)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), CGEventGetFlags(event));
-      CGEventRef result = value ? eventWithSymbol(event, value) : NULL;
+      if (!pinyinActive || type != kCGEventKeyDown) return event;
+      unsigned key = (unsigned)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+      UniChar value = asciiSymbol(key, CGEventGetFlags(event));
+      CGEventRef result = value ? eventWithSymbol(event, (CGKeyCode)key, value) : NULL;
       return result ? result : event;
     }
 
     #ifdef TEST
     /* 测真实回调的对象身份和字节内容；透传不能悄悄改成内容相同的新事件。 */
-    static void checkKeyEvent(CGEventType type, CGKeyCode key, CGEventFlags flags, UniChar expected) {
+    static void checkKeyEvent(CGEventType type, CGKeyCode key, CGEventFlags flags, bool repeat, UniChar expected) {
       CGEventRef original = CGEventCreateKeyboardEvent(NULL, key, type == kCGEventKeyDown);
       assert(original);
       CGEventSetFlags(original, flags);
       CGEventSetTimestamp(original, 123456);
-      CGEventSetIntegerValueField(original, kCGKeyboardEventAutorepeat, 1);
+      CGEventSetIntegerValueField(original, kCGKeyboardEventAutorepeat, repeat);
       CGEventSetIntegerValueField(original, kCGEventSourceUserData, 0x50494e59);
       CFDataRef before = CGEventCreateData(NULL, original);
       assert(before);
@@ -237,7 +256,7 @@ let
         assert(CGEventGetType(result) == kCGEventKeyDown && CGEventGetFlags(result) == 0);
         assert(CGEventGetIntegerValueField(result, kCGKeyboardEventKeycode) == key);
         assert(CGEventGetTimestamp(result) == CGEventGetTimestamp(original));
-        assert(CGEventGetIntegerValueField(result, kCGKeyboardEventAutorepeat) == 1);
+        assert(CGEventGetIntegerValueField(result, kCGKeyboardEventAutorepeat) == repeat);
         assert(CGEventGetIntegerValueField(result, kCGEventSourceUserData) == 0);
         int64_t state = CGEventGetIntegerValueField(result, kCGEventSourceStateID);
         assert(state != kCGEventSourceStateCombinedSessionState && state != kCGEventSourceStateHIDSystemState);
@@ -257,9 +276,9 @@ let
         { kVK_ANSI_Minus, true, '_' }, { kVK_ANSI_LeftBracket, true, '{' },
         { kVK_ANSI_RightBracket, true, '}' }, { kVK_ANSI_Backslash, false, '\\' },
         { kVK_ANSI_Quote, false, 0x27 }, { kVK_ANSI_Quote, true, 0x22 },
-        { kVK_ANSI_Comma, true, '<' }, { kVK_ANSI_Period, true, '>' },
-        { kVK_ANSI_Grave, false, 0x60 }
+        { kVK_ANSI_Comma, true, '<' }, { kVK_ANSI_Period, true, '>' }
       };
+      selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
       for (unsigned key = 0; key <= KEYCODE_COUNT; key++) {
         for (unsigned shift = 0; shift < 2; shift++) {
           UniChar expected = 0;
@@ -267,27 +286,29 @@ let
           for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
             if (cases[i].key == key && cases[i].shift == (bool)shift) expected = cases[i].value;
           assert(asciiSymbol(key, flags) == expected);
-          checkKeyEvent(kCGEventKeyDown, key, flags, expected);
-          checkKeyEvent(kCGEventKeyUp, key, flags, 0);
+          checkKeyEvent(kCGEventKeyDown, key, flags, false, expected);
+          checkKeyEvent(kCGEventKeyDown, key, flags, true, expected);
+          checkKeyEvent(kCGEventKeyUp, key, flags, false, 0);
           CGEventFlags shortcuts[] = { kCGEventFlagMaskCommand, kCGEventFlagMaskControl,
                                       kCGEventFlagMaskAlternate, kCGEventFlagMaskSecondaryFn };
           for (unsigned i = 0; i < sizeof shortcuts / sizeof *shortcuts; i++) {
-            checkKeyEvent(kCGEventKeyDown, key, flags | shortcuts[i], 0);
-            checkKeyEvent(kCGEventKeyUp, key, flags | shortcuts[i], 0);
+            checkKeyEvent(kCGEventKeyDown, key, flags | shortcuts[i], false, 0);
+            checkKeyEvent(kCGEventKeyUp, key, flags | shortcuts[i], false, 0);
           }
         }
       }
-      /* 普通翻页键无论重复、抬键或组合修饰都不允许被替换。 */
-      const CGKeyCode navigation[] = { kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket,
-                                      kVK_ANSI_Minus, kVK_ANSI_Equal };
-      for (unsigned i = 0; i < sizeof navigation / sizeof *navigation; i++) {
-        checkKeyEvent(kCGEventKeyDown, navigation[i], 0, 0);
-        checkKeyEvent(kCGEventKeyDown, navigation[i], 0, 0);
-        checkKeyEvent(kCGEventKeyUp, navigation[i], kCGEventFlagMaskCommand, 0);
+      /* 切换到 ABC、其他输入法或无法识别时，所有补充键都必须原样放行。 */
+      CFStringRef otherSources[] = { CFSTR("com.apple.keylayout.ABC"), CFSTR("other"), NULL };
+      for (unsigned i = 0; i < sizeof otherSources / sizeof *otherSources; i++) {
+        selectInputSource(otherSources[i]);
+        for (unsigned j = 0; j < sizeof cases / sizeof *cases; j++)
+          checkKeyEvent(kCGEventKeyDown, cases[j].key, cases[j].shift ? kCGEventFlagMaskShift : 0, false, 0);
+        selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, 0x27);
       }
       assert(handleKeyboardEvent(NULL, kCGEventTapDisabledByTimeout, NULL, NULL) == NULL);
       assert(handleKeyboardEvent(NULL, kCGEventTapDisabledByUserInput, NULL, NULL) == NULL);
-      puts("PASS: 11 supplemental symbols, raw navigation, native symbols, shortcuts, key-up and private events");
+      puts("PASS: input source switching, 10 supplemental symbols, native backtick and navigation, native symbols, shortcuts, key-up and private events");
       return 0;
     }
     #endif
@@ -298,6 +319,10 @@ let
     static void updateEventTap(CFRunLoopTimerRef timer, void *context) {
       (void)timer;
       (void)context;
+      TISInputSourceRef input = TISCopyCurrentKeyboardInputSource();
+      selectInputSource(input ? TISGetInputSourceProperty(input, kTISPropertyInputSourceID) : NULL);
+      if (input) CFRelease(input);
+      if (!pinyinActive && !eventTap) return;
       bool trusted = AXIsProcessTrusted();
       if (eventTap && (!trusted || !CFMachPortIsValid(eventTap))) {
         CGEventTapEnable(eventTap, false);
@@ -306,10 +331,12 @@ let
         eventTap = NULL;
       }
       if (eventTap) {
-        if (!CGEventTapIsEnabled(eventTap)) CGEventTapEnable(eventTap, true);
+        // 非拼音时保留端口但停用监听，定时检查不能将其误启用。
+        if (CGEventTapIsEnabled(eventTap) != pinyinActive)
+          CGEventTapEnable(eventTap, pinyinActive);
         return;
       }
-      if (!trusted) return;
+      if (!trusted || !pinyinActive) return;
       eventTap = CGEventTapCreate(
         kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
         CGEventMaskBit(kCGEventKeyDown), handleKeyboardEvent, NULL);
@@ -329,8 +356,11 @@ let
       if (!AXIsProcessTrusted()) {
         fputs("Grant Accessibility to PinyinASCII.app to enable punctuation conversion.\n", stderr);
       }
+      CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &pinyinActive,
+        refreshInputSource, kTISNotifySelectedKeyboardInputSourceChanged, NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately);
       updateEventTap(NULL, NULL);
-      // 每两秒检查权限和端口，授予权限后不必重新启动程序。
+      // 每两秒校正输入源并检查权限和端口，授予权限后不必重新启动程序。
       CFRunLoopTimerRef retry = CFRunLoopTimerCreate(
         NULL, CFAbsoluteTimeGetCurrent() + 2, 2, 0, 0, updateEventTap, NULL);
       CFRunLoopAddTimer(CFRunLoopGetCurrent(), retry, kCFRunLoopCommonModes);
@@ -408,7 +438,7 @@ let
       /usr/bin/codesign --force --sign - "$out/Applications/PinyinASCII.app"
     '';
     meta = {
-      description = "Native Apple Pinyin halfwidth punctuation with global ASCII supplements";
+      description = "ASCII punctuation supplements for Apple Simplified Pinyin";
       license = lib.licenses.mit;
       platforms = lib.platforms.darwin;
       mainProgram = "pinyin-ascii";
@@ -418,7 +448,7 @@ in
 {
   # 仅导入模块没有运行副作用；调用方显式 enable。package 可单独构建或 overrideAttrs。
   options.services.apple-pinyin-ascii-punctuation = {
-    enable = lib.mkEnableOption "Apple 拼音原生半角标点与全局 ASCII 补充转换";
+    enable = lib.mkEnableOption "Apple 拼音原生半角标点与简体拼音 ASCII 补充转换";
     localSigning = lib.mkEnableOption "使用登录钥匙串中的专用身份签名并运行 PinyinASCII";
     package = lib.mkOption {
       type = lib.types.package;
@@ -427,7 +457,7 @@ in
       description = ''
         后台原生程序包；替换时须保留
         Applications/PinyinASCII.app/Contents/MacOS/pinyin-ascii 路径。
-        默认包不查询输入源或组词状态，只补 ANSI 美式键位的原生半角缺漏。
+        默认包仅在 Apple 简体拼音下转换，不查询组词状态，只补 ANSI 美式键位的原生半角缺漏。
         构建时测试补充字符、原事件透传与私有事件；真实输入法仍需交互验证。
       '';
     };

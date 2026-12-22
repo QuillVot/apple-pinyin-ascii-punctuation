@@ -17,7 +17,8 @@ The app icon pairs a white A and straight quote on a blue rounded square. Its SV
 ## Behavior and requirements
 
 - When enabled, the module declares Apple Pinyin's **Use Halfwidth Punctuation** setting (`usesHalfwidthPunctuation = true`) through Home Manager's `targets.darwin.defaults`. Native handling remains responsible for the other punctuation and for Pinyin composition.
-- The converter supplements eleven punctuation characters. It uses physical ANSI US key positions across input sources, without looking up the selected input source or reading composition ranges or text contents.
+- Only Apple Simplified Pinyin (`com.apple.inputmethod.SCIM.ITABC`) receives the ten supplemental characters. The app checks the input source at startup, on source changes and every two seconds, without reading composition or text. The keyboard tap is enabled only for Simplified Pinyin and disabled for ABC, other sources and unknown sources.
+- Backticks pass through unchanged for Telegram code blocks. Output depends on the input source.
 - Unshifted `[`, `]`, `-` and `=` always keep their original events, preserving Apple Pinyin's candidate navigation. Native input handling supplies their text when appropriate. Shifted `{`, `}` and `_` are supplemented; `+` uses native handling.
 - Command, Option, Control and Fn combinations, unshifted number keys and every key-up event pass through unchanged.
 - For a converted key down, the program creates a fresh keyboard event from a private event source, retains the physical key code, timestamp and repeat value, supplies the ASCII Unicode character and clears modifier flags.
@@ -28,10 +29,10 @@ The private-source event construction follows the approach in [Tail Input](https
 The supplemental characters are:
 
 ```text
-$ ^ _ { } \ ' " < > `
+$ ^ _ { } \ ' " < >
 ```
 
-Use this full ASCII punctuation set as an interactive checklist. Native halfwidth punctuation and the supplement together target the full set; the converter does not rewrite every character:
+Use this full ASCII punctuation set as an interactive checklist. Backtick output depends on the input source; the converter does not rewrite every character:
 
 ```text
 !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~
@@ -77,7 +78,7 @@ nix flake check --no-write-lock-file
 nix flake check --all-systems --no-build --no-write-lock-file
 ```
 
-The first check command builds the current system's package, module and tools checks. The package build tests the eleven supplemental mappings, shortcut and navigation-key passthrough, key-up passthrough and replacement-event properties. The tools check builds the tools and tests their help arguments; it does not open the probe UI or start keyboard monitoring. The second command evaluates all declared Darwin systems without cross-building them. Neither command installs or activates a Home Manager configuration.
+The first check command builds the current system's package, module and tools checks. The package build tests the ten supplemental mappings, shortcut and navigation-key passthrough, key-up passthrough and replacement-event properties. The tools check builds the tools and tests their help arguments; it does not open the probe UI or start keyboard monitoring. The second command evaluates all declared Darwin systems without cross-building them. Neither command installs or activates a Home Manager configuration.
 
 These checks do not establish that real applications accept the replacement events, that native halfwidth punctuation is effective, or that candidate navigation and permissions work interactively.
 
@@ -103,13 +104,13 @@ launchctl print "gui/$(id -u)/org.nix-community.home.pinyin-ascii"
 tail -n 10 ~/Library/Logs/pinyin-ascii.log
 ```
 
-After an update, if the permission toggle is on but the current service never logs a new `PinyinASCII active` entry, check the macOS TCC logs. Use the recovery below only if they report `Failed to match existing code requirement` for `org.nixconfig.pinyin-ascii`: the saved grant may still refer to an older ad-hoc signature. Apple explains how code requirements identify an app in [TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html).
+Select Apple Simplified Pinyin first. After an update, if the permission toggle is on but the current service never logs a new `PinyinASCII active` entry, check the macOS TCC logs. Use the recovery below only if they report `Failed to match existing code requirement` for `org.nixconfig.pinyin-ascii`: the saved grant may still refer to an older ad-hoc signature. Apple explains how code requirements identify an app in [TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html).
 
 ```sh
 tccutil reset Accessibility org.nixconfig.pinyin-ascii
 ```
 
-Confirm that the reset succeeds, then add and allow the **current installed** `PinyinASCII.app` again on the permission page. This resets only this app's Accessibility decision; it does not grant access. The service retries automatically. Confirm a new `PinyinASCII active` log entry and an enabled event tap for its PID before resuming tests. This recovery is for a confirmed signature mismatch, not a routine update step.
+Confirm that the reset succeeds, then add and allow the **current installed** `PinyinASCII.app` again on the permission page. This resets only this app's Accessibility decision; it does not grant access. The service retries automatically. With Simplified Pinyin selected, confirm a new `PinyinASCII active` log entry and an enabled event tap for its PID before resuming tests. This recovery is for a confirmed signature mismatch, not a routine update step.
 
 Set `services.apple-pinyin-ascii-punctuation.enable = false;` and apply Home Manager to disable it.
 
@@ -135,14 +136,14 @@ The repository contains source and documentation images. App build outputs, loca
 
 Physical validation of the installed revision is required; the checklist below is not a record of passing results.
 
-1. Enable native halfwidth punctuation and disable application smart quotes. In both ABC and Apple Simplified Pinyin, type the full symbol set above with physical ANSI keys while no composition is active. Also check Command/Option/Control/Fn combinations, unshifted number selection, repeats and releasing Shift before key up. Pasting the symbols does not test input processing.
+1. Enable native halfwidth punctuation and disable application smart quotes. In both ABC and Apple Simplified Pinyin, type the full symbol set above with physical ANSI keys while no composition is active. Also check Command/Option/Control/Fn combinations, unshifted number selection, repeats and releasing Shift before key up. Pasting the symbols does not test input processing. Switch back to ABC and verify native typing again.
 2. Compose `xi'an` and `chang'an`. Confirm that the apostrophe separates syllables and both words still produce normal Pinyin candidates. Also check literal single and double quotes outside composition.
 3. Expand a candidate window and test each of `]`, `[`, `-` and `=` individually. For each key, compare the candidate at the same numbered position before and after; a dispatch log or a forward/back round trip alone does not prove that each key paged. Use the physical ANSI `=` key (virtual key 24), not keypad `=` (key 81) or automation that adds Shift.
 4. Check shifted `{`, `}`, `_` and `+` individually, together with both quotes and the remaining supplemental symbols.
 
 Applications may ignore event Unicode text, translate from the physical key code, or apply their own text replacements. Directed synthetic events can also behave differently from physical input. Verify separators, quotes and candidate navigation in each target application, especially Electron applications.
 
-The converter uses ANSI US physical key positions across input sources. Other layouts may have their characters replaced, and other input methods' special keys have not been individually verified. Unshifted `[`, `]`, `-` and `=` remain native in every input source; their output depends on that input source and application. Native halfwidth punctuation and the supplement are separate parts of the behavior, and build checks cannot replace application-level checks.
+The converter assumes ANSI US physical key positions. Unshifted `[`, `]`, `-` and `=` remain native in every input source; their output depends on that input source and application. Native halfwidth punctuation and the supplement are separate parts of the behavior, and build checks cannot replace application-level checks.
 
 ## License and references
 
