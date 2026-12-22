@@ -33,6 +33,27 @@ let
       };
     }
   ];
+  withMapping =
+    punctuation:
+    (evaluate [
+      module
+      {
+        services.apple-pinyin-ascii-punctuation = {
+          enable = true;
+          inherit punctuation;
+        };
+      }
+    ]).config.services.apple-pinyin-ascii-punctuation;
+  custom = withMapping {
+    "？" = "`";
+    "！" = "\\";
+    "：" = "\"";
+    "·" = "!";
+    "，" = "$";
+  };
+  empty = withMapping { };
+  validMapping =
+    value: (builtins.tryEval (builtins.deepSeq (withMapping value).punctuation true)).success;
   signedAgent = signed.config.launchd.agents.pinyin-ascii;
   agent = enabled.config.launchd.agents.pinyin-ascii;
   package = enabled.config.services.apple-pinyin-ascii-punctuation.package;
@@ -70,6 +91,62 @@ assert
 assert signedAgent.config.EnvironmentVariables.PINYIN_ASCII_BUILD == toString package;
 assert !(builtins.elem package signed.config.home.packages);
 
-pkgs.runCommand "pinyin-ascii-module-check" { } ''
-  touch "$out"
-''
+# Independent fixture: a missing or changed default must fail before C generation.
+assert
+  enabled.config.services.apple-pinyin-ascii-punctuation.punctuation == {
+    "¥" = "$";
+    "……" = "^";
+    "——" = "_";
+    "「" = "{";
+    "」" = "}";
+    "、" = "\\";
+    "‘" = "'";
+    "’" = "'";
+    "“" = "\"";
+    "”" = "\"";
+    "《" = "<";
+    "》" = ">";
+    "·" = "`";
+  };
+
+# User mappings replace the default table; aliases must share one target.
+assert
+  custom.punctuation == {
+    "？" = "`";
+    "！" = "\\";
+    "：" = "\"";
+    "·" = "!";
+    "，" = "$";
+  };
+assert empty.punctuation == { };
+assert validMapping {
+  "‘" = "'";
+  "’" = "'";
+};
+assert
+  !(validMapping {
+    "“" = "'";
+    "”" = "\"";
+  });
+assert !(validMapping { "【" = "["; });
+assert !(validMapping { "[" = "["; });
+assert !(validMapping { "。" = ".."; });
+assert custom.package != package && empty.package != custom.package;
+pkgs.runCommandCC "pinyin-ascii-module-check"
+  {
+    mappingPackages = [
+      custom.package
+      empty.package
+    ];
+  }
+  ''
+    checkFixture() {
+      $CC -O2 -Wall -Wextra -Werror -DTEST "-DTEST_REPOSITORY_$1" \
+        -framework ApplicationServices -framework Carbon "$2" -o policy-test
+      ./policy-test
+    }
+    checkFixture DEFAULTS ${package.src}
+    checkFixture CUSTOM ${custom.package.src}
+    checkFixture EMPTY ${empty.package.src}
+    touch "$out"
+  ''

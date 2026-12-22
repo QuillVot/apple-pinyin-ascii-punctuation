@@ -136,20 +136,78 @@ let
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
   '';
-  # Apple 原生半角处理逗号、句号、括号等；这里只补它遗漏的 10 个字符。
-  # 每项依次为普通、Shift 字符，空格表示原样通过；普通数字和 []-= 不拦截。
-  keyMap = {
-    ANSI_4 = " $";
-    ANSI_6 = " ^";
-    ANSI_Minus = " _";
-    ANSI_LeftBracket = " {";
-    ANSI_RightBracket = " }";
-    ANSI_Backslash = "\\ ";
-    ANSI_Quote = "'\"";
-    ANSI_Comma = " <";
-    ANSI_Period = " >";
-    # 反引号保留原始事件，避免干扰 Telegram 代码块输入。
+  # ANSI 键帽：下标 0 为普通键，1 为 Shift。空格占位，不开放数字选词和候选翻页键。
+  keyCaps = {
+    "1" = " !";
+    "2" = " @";
+    "3" = " #";
+    "4" = " $";
+    "5" = " %";
+    "6" = " ^";
+    "7" = " &";
+    "8" = " *";
+    "9" = " (";
+    "0" = " )";
+    Minus = " _";
+    Equal = " +";
+    LeftBracket = " {";
+    RightBracket = " }";
+    Backslash = "\\|";
+    Quote = "'\"";
+    Comma = ",<";
+    Period = ".>";
+    Grave = "`~";
+    Semicolon = ";:";
+    Slash = "/?";
   };
+  symbols = lib.remove " " (lib.stringToCharacters (lib.concatStrings (lib.attrValues keyCaps)));
+  # 左侧是键位标签，不读取已输入的文本。左右引号和同键异体符号共用一条规则。
+  aliases = {
+    "！" = "!";
+    "＠" = "@";
+    "＃" = "#";
+    "¥" = "$";
+    "￥" = "$";
+    "％" = "%";
+    "……" = "^";
+    "＆" = "&";
+    "＊" = "*";
+    "（" = "(";
+    "）" = ")";
+    "——" = "_";
+    "＋" = "+";
+    "「" = "{";
+    "」" = "}";
+    "、" = "\\";
+    "｜" = "|";
+    "‘" = "'";
+    "’" = "'";
+    "“" = "\"";
+    "”" = "\"";
+    "，" = ",";
+    "。" = ".";
+    "《" = "<";
+    "》" = ">";
+    "·" = "`";
+    "～" = "~";
+    "；" = ";";
+    "：" = ":";
+    "／" = "/";
+    "？" = "?";
+  };
+  # 构建时将同一物理键的配置合并，避免遍历顺序决定输出。
+  groupKeys = lib.groupBy (name: aliases.${name} or name);
+  byKey = groupKeys (builtins.attrNames cfg.punctuation);
+  action =
+    char:
+    if builtins.hasAttr char byKey then
+      toString (lib.strings.charToInt cfg.punctuation.${builtins.head byKey.${char}})
+    else
+      "0";
+  keyMap = lib.mapAttrsToList (
+    key: caps:
+    "[kVK_ANSI_${key}] = { ${lib.concatMapStringsSep ", " action (lib.stringToCharacters caps)} },"
+  ) keyCaps;
   source = pkgs.writeText "pinyin-ascii.c" ''
     /*
     ${licenseText}
@@ -158,36 +216,74 @@ let
     #include <Carbon/Carbon.h>
     #include <assert.h>
     #include <stdio.h>
+    #include <string.h>
 
-    /* 按 Apple ANSI 虚拟键位定义映射，未适配其他符号布局；未列出的键不转换。 */
+    /* 表项为目标 ASCII 码，未配置的按键为 0。 */
     enum { KEYCODE_COUNT = 128 };
+    static const unsigned char actions[KEYCODE_COUNT][2] = {
+      ${lib.concatStringsSep "\n" keyMap}
+    };
 
-    static const char symbolsByKeyCode[KEYCODE_COUNT][3] = {
-      ${lib.concatStringsSep "\n" (
-        lib.mapAttrsToList (key: value: "[kVK_${key}] = ${builtins.toJSON value},") keyMap
+    static const CGEventFlags shortcuts = kCGEventFlagMaskCommand | kCGEventFlagMaskControl |
+                                          kCGEventFlagMaskAlternate | kCGEventFlagMaskSecondaryFn;
+    static const bool letterKeys[KEYCODE_COUNT] = {
+      ${lib.concatMapStringsSep ", " (letter: "[kVK_ANSI_${letter}] = true") (
+        lib.stringToCharacters "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
       )}
     };
 
-    /* 纯策略：只补原生遗漏符号；不查询组词状态，普通 []-= 永远不在转换表中。 */
-    static UniChar asciiSymbol(unsigned key, CGEventFlags flags) {
-      CGEventFlags shortcuts = kCGEventFlagMaskCommand | kCGEventFlagMaskControl |
-                               kCGEventFlagMaskAlternate | kCGEventFlagMaskSecondaryFn;
+    static UniChar keyAction(unsigned key, CGEventFlags flags) {
       if (key >= KEYCODE_COUNT || (flags & shortcuts)) return 0;
-      char value = symbolsByKeyCode[key][(flags & kCGEventFlagMaskShift) != 0];
-      return value == ' ' ? 0 : (unsigned char)value;
+      return actions[key][(flags & kCGEventFlagMaskShift) != 0];
     }
 
+    static CGKeyCode outputKey(CGKeyCode key, UniChar value) {
+      switch (value) {
+        case '`': return kVK_ANSI_Grave;
+        case '\\': return kVK_ANSI_Backslash;
+        case '"': return kVK_ANSI_Quote;
+        default: return key;
+      }
+    }
+
+    /* 仅跨实体键的英文布局需要接收抬键。 */
+    static CGEventMask keyboardMask(void) {
+      CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown);
+      for (unsigned key = 0; key < KEYCODE_COUNT; key++)
+        for (unsigned shift = 0; shift < 2; shift++)
+          if (outputKey(key, actions[key][shift]) != key) return mask | CGEventMaskBit(kCGEventKeyUp);
+      return mask;
+    }
+
+    static CGEventFlags layoutFlags(UniChar value) {
+      if (value == '`' || value == '\\') return kCGEventFlagMaskAlphaShift;
+      if (value == '"') return kCGEventFlagMaskAlphaShift | kCGEventFlagMaskShift;
+      return 0;
+    }
+
+    #ifdef TEST
+    static bool failEventCreation;
+    #endif
+
     /* 使用独立私有事件源，而不是复制原事件的路由及输入法元数据。
-       保留物理键码供 Apple 拼音解释分音；ASCII 字符已确定，清除 Shift 等修饰。
+       组词中的反引号、反斜杠和双引号可由英文键位直接输出，避免注入字符被吞。
        该路径参考 Tail Input；定向合成输入与实体键盘仍需分别验证。 */
     static CGEventRef eventWithSymbol(CGEventRef original, CGKeyCode key, UniChar value) {
+      #ifdef TEST
+      if (failEventCreation) return NULL;
+      #endif
       CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
       if (!source) return NULL;
-      CGEventRef result = CGEventCreateKeyboardEvent(source, key, true);
+      CGEventFlags layout = layoutFlags(value);
+      CGEventRef result = CGEventCreateKeyboardEvent(source, outputKey(key, value), true);
       CFRelease(source);
       if (result) {
-        CGEventKeyboardSetUnicodeString(result, 1, &value);
-        CGEventSetFlags(result, 0);
+        if (layout) {
+          CGEventSetFlags(result, layout);
+        } else {
+          CGEventKeyboardSetUnicodeString(result, 1, &value);
+          CGEventSetFlags(result, 0);
+        }
         CGEventSetTimestamp(result, CGEventGetTimestamp(original));
         CGEventSetIntegerValueField(result, kCGKeyboardEventAutorepeat,
           CGEventGetIntegerValueField(original, kCGKeyboardEventAutorepeat));
@@ -198,9 +294,26 @@ let
     static CFMachPortRef eventTap;
     /* 输入源通知与按键回调在主运行循环处理，避免逐键查询输入法。 */
     static bool pinyinActive;
+    /* 估算连续拼音长度（含分音符），不保存输入内容。 */
+    static unsigned spellingLength;
+    /* 只记录已成功改键且尚未释放的布局字符，切源不丢弃配对。 */
+    static unsigned char held[KEYCODE_COUNT];
+
+    static bool tapNeeded(void) {
+      if (pinyinActive) return true;
+      for (unsigned i = 0; i < KEYCODE_COUNT; i++)
+        if (held[i]) return true;
+      return false;
+    }
+
+    static void resetKeyboard(void) {
+      spellingLength = 0;
+      memset(held, 0, sizeof held);
+    }
 
     static void selectInputSource(CFStringRef sourceID) {
       pinyinActive = sourceID && CFEqual(sourceID, CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      if (!pinyinActive) spellingLength = 0;
     }
 
     #ifndef TEST
@@ -217,21 +330,75 @@ let
     }
     #endif
 
-    /* 只替换按下事件；所有抬键、候选翻页键和快捷键直接返回原对象。
-       Quartz 接管新事件的所有权；创建失败则放行，不重发事件、不维护配对状态。 */
+    /* 首次按下创建失败时放行；配对抬键直接改键码，不依赖事件分配。 */
     static CGEventRef handleKeyboardEvent(CGEventTapProxy proxy, CGEventType type,
                                           CGEventRef event, void *context) {
       (void)proxy;
       (void)context;
       if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        resetKeyboard();
+        fputs(type == kCGEventTapDisabledByTimeout ? "PinyinASCII tap timeout\n" :
+              "PinyinASCII tap disabled by user input\n", stderr);
         if (pinyinActive && eventTap && CFMachPortIsValid(eventTap) && AXIsProcessTrusted())
           CGEventTapEnable(eventTap, true);
         return event;
       }
-      if (!pinyinActive || type != kCGEventKeyDown) return event;
+      if (type == kCGEventLeftMouseDown) {
+        spellingLength = 0;
+        return event;
+      }
+      if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
       unsigned key = (unsigned)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-      UniChar value = asciiSymbol(key, CGEventGetFlags(event));
-      CGEventRef result = value ? eventWithSymbol(event, (CGKeyCode)key, value) : NULL;
+      if (key >= KEYCODE_COUNT) return event;
+      bool repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat);
+      CGEventFlags flags = CGEventGetFlags(event);
+      if (held[key]) {
+        if (type == kCGEventKeyDown && repeat) {
+          if (flags & shortcuts) return event;
+          CGEventRef repeated = eventWithSymbol(event, key, held[key]);
+          if (repeated) return repeated;
+          CGEventSetFlags(event, layoutFlags(held[key]));
+          CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, outputKey(key, held[key]));
+          return event;
+        }
+        /* 新一次非重复按下也结束旧配对，避免漏收抬键后误改下一次释放。 */
+        if (type == kCGEventKeyUp)
+          CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, outputKey(key, held[key]));
+        held[key] = 0;
+        if (!tapNeeded() && eventTap) CGEventTapEnable(eventTap, false);
+      }
+      if (type == kCGEventKeyUp || !pinyinActive) return event;
+      if (flags & (shortcuts | kCGEventFlagMaskAlphaShift)) spellingLength = 0;
+      if (!(flags & (shortcuts | kCGEventFlagMaskShift | kCGEventFlagMaskAlphaShift))) {
+        if (letterKeys[key]) {
+          spellingLength++;
+          return event;
+        }
+        if (key == kVK_Delete) {
+          if (spellingLength) spellingLength--;
+          return event;
+        }
+        if (key == kVK_ANSI_LeftBracket || key == kVK_ANSI_RightBracket ||
+            key == kVK_ANSI_Minus || key == kVK_ANSI_Equal) return event;
+        if (spellingLength && key == kVK_ANSI_Quote) {
+          spellingLength++;
+          return event;
+        }
+      }
+      UniChar value = keyAction(key, flags);
+      bool composing = spellingLength != 0;
+      spellingLength = 0;
+      /* 未选词时按目标字符保护，普通键也可以映射到易丢失的标点。 */
+      if (composing) {
+        switch (value) {
+          case '$': case '^': case '_': case '{': case '}': case '<': case '>':
+            return event;
+        }
+      }
+      bool crossKey = outputKey(key, value) != key;
+      if (repeat && crossKey) return event;
+      CGEventRef result = value ? eventWithSymbol(event, key, value) : NULL;
+      if (result && crossKey) held[key] = value;
       return result ? result : event;
     }
 
@@ -251,10 +418,20 @@ let
         UniChar value = 0;
         UniCharCount length = 0;
         assert(result && result != original);
-        CGEventKeyboardGetUnicodeString(result, 1, &length, &value);
-        assert(length == 1 && value == expected);
-        assert(CGEventGetType(result) == kCGEventKeyDown && CGEventGetFlags(result) == 0);
-        assert(CGEventGetIntegerValueField(result, kCGKeyboardEventKeycode) == key);
+        assert(CGEventGetType(result) == kCGEventKeyDown);
+        CGKeyCode target = key;
+        if (expected == '`') target = kVK_ANSI_Grave;
+        if (expected == '\\') target = kVK_ANSI_Backslash;
+        if (expected == '"') target = kVK_ANSI_Quote;
+        if (expected == '`' || expected == '\\' || expected == '"') {
+          CGEventFlags shift = expected == '"' ? kCGEventFlagMaskShift : 0;
+          assert(CGEventGetFlags(result) == (kCGEventFlagMaskAlphaShift | shift));
+        } else {
+          assert(CGEventGetFlags(result) == 0);
+          CGEventKeyboardGetUnicodeString(result, 1, &length, &value);
+          assert(length == 1 && value == expected);
+        }
+        assert(CGEventGetIntegerValueField(result, kCGKeyboardEventKeycode) == target);
         assert(CGEventGetTimestamp(result) == CGEventGetTimestamp(original));
         assert(CGEventGetIntegerValueField(result, kCGKeyboardEventAutorepeat) == repeat);
         assert(CGEventGetIntegerValueField(result, kCGEventSourceUserData) == 0);
@@ -269,26 +446,97 @@ let
       CFRelease(original);
     }
 
+    static void checkRelease(CGKeyCode key, UniChar value) {
+      CGKeyCode target = key;
+      if (value == '`') target = kVK_ANSI_Grave;
+      if (value == '\\') target = kVK_ANSI_Backslash;
+      if (value == '"') target = kVK_ANSI_Quote;
+      if (target == key) {
+        checkKeyEvent(kCGEventKeyUp, key, 0, false, 0);
+        return;
+      }
+      CGEventRef up = CGEventCreateKeyboardEvent(NULL, key, false);
+      assert(up && handleKeyboardEvent(NULL, kCGEventKeyUp, up, NULL) == up);
+      assert(CGEventGetIntegerValueField(up, kCGKeyboardEventKeycode) == target);
+      CFRelease(up);
+      checkKeyEvent(kCGEventKeyUp, key, 0, false, 0);
+    }
+
     int main(void) {
-      /* 独立键位样例防止左右括号或 Shift 映射互换仍通过字符集合测试。 */
-      const struct { CGKeyCode key; bool shift; UniChar value; } cases[] = {
-        { kVK_ANSI_4, true, '$' }, { kVK_ANSI_6, true, '^' },
-        { kVK_ANSI_Minus, true, '_' }, { kVK_ANSI_LeftBracket, true, '{' },
-        { kVK_ANSI_RightBracket, true, '}' }, { kVK_ANSI_Backslash, false, '\\' },
-        { kVK_ANSI_Quote, false, 0x27 }, { kVK_ANSI_Quote, true, 0x22 },
-        { kVK_ANSI_Comma, true, '<' }, { kVK_ANSI_Period, true, '>' }
-      };
+      /* 默认表逐键检查实际回调输出，不从别名或生成表推导预期值。 */
+      #ifdef TEST_REPOSITORY_DEFAULTS
       selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_4, kCGEventFlagMaskShift, false, '$');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_6, kCGEventFlagMaskShift, false, '^');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Minus, kCGEventFlagMaskShift, false, '_');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_LeftBracket, kCGEventFlagMaskShift, false, '{');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_RightBracket, kCGEventFlagMaskShift, false, '}');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Backslash, 0, false, '\\');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, 0x27);
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, kCGEventFlagMaskShift, false, '"');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Comma, kCGEventFlagMaskShift, false, '<');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Period, kCGEventFlagMaskShift, false, '>');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Grave, 0, false, '`');
+      #elif defined(TEST_REPOSITORY_CUSTOM)
+      selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      const struct { CGKeyCode key; UniChar target; } crossKeys[] = {
+        { kVK_ANSI_Slash, '`' }, { kVK_ANSI_1, '\\' }, { kVK_ANSI_Semicolon, '"' }
+      };
+      for (unsigned i = 0; i < sizeof crossKeys / sizeof *crossKeys; i++) {
+        CGKeyCode key = crossKeys[i].key;
+        UniChar target = crossKeys[i].target;
+        checkKeyEvent(kCGEventKeyDown, key, kCGEventFlagMaskShift, false, target);
+        checkKeyEvent(kCGEventKeyDown, key, 0, true, target);
+        checkRelease(key, target);
+      }
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Grave, 0, false, '!');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Comma, 0, false, '$');
+      #elif defined(TEST_REPOSITORY_EMPTY)
+      selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      for (unsigned key = 0; key < KEYCODE_COUNT; key++) {
+        checkKeyEvent(kCGEventKeyDown, key, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, key, kCGEventFlagMaskShift, false, 0);
+      }
+      #endif
+      const struct { CGKeyCode key; bool shift; UniChar value; } cases[] = {
+        { kVK_ANSI_4, true, ${action "$"} }, { kVK_ANSI_6, true, ${action "^"} },
+        { kVK_ANSI_Minus, true, ${action "_"} }, { kVK_ANSI_LeftBracket, true, ${action "{"} },
+        { kVK_ANSI_RightBracket, true, ${action "}"} }, { kVK_ANSI_Backslash, false, ${action "\\"} },
+        { kVK_ANSI_Quote, false, ${action "'"} }, { kVK_ANSI_Quote, true, ${action "\""} },
+        { kVK_ANSI_Comma, true, ${action "<"} }, { kVK_ANSI_Period, true, ${action ">"} },
+        { kVK_ANSI_Grave, false, ${action "`"} }, { kVK_ANSI_Slash, true, ${action "?"} },
+        { kVK_ANSI_LeftBracket, false, 0 }, { kVK_ANSI_RightBracket, false, 0 },
+        { kVK_ANSI_Minus, false, 0 }, { kVK_ANSI_Equal, false, 0 }
+      };
+      for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
+        assert(actions[cases[i].key][cases[i].shift] == cases[i].value);
+      selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      bool needsRelease = false;
       for (unsigned key = 0; key <= KEYCODE_COUNT; key++) {
         for (unsigned shift = 0; shift < 2; shift++) {
-          UniChar expected = 0;
+          UniChar expected = key < KEYCODE_COUNT ? actions[key][shift] : 0;
           CGEventFlags flags = shift ? kCGEventFlagMaskShift : 0;
-          for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
-            if (cases[i].key == key && cases[i].shift == (bool)shift) expected = cases[i].value;
-          assert(asciiSymbol(key, flags) == expected);
+          assert(keyAction(key, flags) == expected);
           checkKeyEvent(kCGEventKeyDown, key, flags, false, expected);
           checkKeyEvent(kCGEventKeyDown, key, flags, true, expected);
-          checkKeyEvent(kCGEventKeyUp, key, flags, false, 0);
+          if (key < KEYCODE_COUNT && held[key]) {
+            needsRelease = true;
+            /* 故意使用与目标相反的 Shift 状态，验证创建失败时仍保持英文布局。 */
+            CGEventRef repeat = CGEventCreateKeyboardEvent(NULL, key, true);
+            assert(repeat);
+            CGEventSetFlags(repeat, expected == '"' ? 0 : kCGEventFlagMaskShift);
+            CGEventSetIntegerValueField(repeat, kCGKeyboardEventAutorepeat, 1);
+            failEventCreation = true;
+            assert(handleKeyboardEvent(NULL, kCGEventKeyDown, repeat, NULL) == repeat);
+            failEventCreation = false;
+            CGEventFlags shiftFlag = expected == '"' ? kCGEventFlagMaskShift : 0;
+            assert(CGEventGetFlags(repeat) == (kCGEventFlagMaskAlphaShift | shiftFlag));
+            CGKeyCode target = expected == '"' ? kVK_ANSI_Quote :
+                               expected == '`' ? kVK_ANSI_Grave : kVK_ANSI_Backslash;
+            assert(CGEventGetIntegerValueField(repeat, kCGKeyboardEventKeycode) == target);
+            CFRelease(repeat);
+          }
+          checkRelease(key, expected);
           CGEventFlags shortcuts[] = { kCGEventFlagMaskCommand, kCGEventFlagMaskControl,
                                       kCGEventFlagMaskAlternate, kCGEventFlagMaskSecondaryFn };
           for (unsigned i = 0; i < sizeof shortcuts / sizeof *shortcuts; i++) {
@@ -297,18 +545,88 @@ let
           }
         }
       }
+      assert(!!(keyboardMask() & CGEventMaskBit(kCGEventKeyUp)) == needsRelease);
+      /* 分音依赖原按键；定时刷新同一输入源不能打断，选词或点击后恢复映射。 */
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
+      selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, 0);
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_N, 0, false, 0);
+      checkKeyEvent(kCGEventKeyDown, kVK_Space, 0, false, 0);
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, ${action "'"});
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_N, 0, false, 0);
+      handleKeyboardEvent(NULL, kCGEventLeftMouseDown, NULL, NULL);
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, ${action "'"});
+      CGKeyCode pages[] = { kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket, kVK_ANSI_Minus, kVK_ANSI_Equal };
+      for (unsigned i = 0; i < sizeof pages / sizeof *pages; i++) {
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_X, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_A, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_Delete, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, pages[i], 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, 0);
+        for (int n = 0; n < 3; n++)
+          checkKeyEvent(kCGEventKeyDown, kVK_Delete, 0, n != 0, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, ${action "'"});
+      }
+      if (actions[kVK_ANSI_Comma][0] == '$') {
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Comma, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Comma, 0, false, '$');
+      }
+      if (actions[kVK_ANSI_Grave][0] == '`') {
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_N, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
+        for (int n = 0; n < 3; n++)
+          checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Grave, 0, false, ${action "`"});
+      }
+      if (actions[kVK_ANSI_Slash][1] == '`') {
+        resetKeyboard();
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_N, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Slash, kCGEventFlagMaskShift, false, '`');
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Slash, 0, true, '`');
+        selectInputSource(CFSTR("com.apple.keylayout.ABC"));
+        assert(tapNeeded());
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Slash, 0, true, '`');
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Grave, 0, false, 0);
+        checkKeyEvent(kCGEventKeyUp, kVK_ANSI_A, 0, false, 0);
+        checkRelease(kVK_ANSI_Slash, '`');
+        assert(!tapNeeded());
+        selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Slash, kCGEventFlagMaskShift, false, '`');
+        handleKeyboardEvent(NULL, kCGEventTapDisabledByTimeout, NULL, NULL);
+        checkKeyEvent(kCGEventKeyUp, kVK_ANSI_Slash, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Slash, kCGEventFlagMaskShift, true, 0);
+      }
+      if (actions[kVK_ANSI_4][1] == '$') {
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_4, kCGEventFlagMaskShift, false, 0);
+      }
+      if (actions[kVK_ANSI_Quote][1] == '"') {
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, kCGEventFlagMaskShift, false, '"');
+      }
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, kCGEventFlagMaskCommand, false, 0);
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, ${action "'"});
       /* 切换到 ABC、其他输入法或无法识别时，所有补充键都必须原样放行。 */
       CFStringRef otherSources[] = { CFSTR("com.apple.keylayout.ABC"), CFSTR("other"), NULL };
       for (unsigned i = 0; i < sizeof otherSources / sizeof *otherSources; i++) {
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_I, 0, false, 0);
         selectInputSource(otherSources[i]);
+        assert(!spellingLength);
         for (unsigned j = 0; j < sizeof cases / sizeof *cases; j++)
           checkKeyEvent(kCGEventKeyDown, cases[j].key, cases[j].shift ? kCGEventFlagMaskShift : 0, false, 0);
         selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
-        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, 0x27);
+        /* 切回拼音后连续敲三次反引号，每次都是独立按键而非长按。 */
+        for (int n = 0; n < 3; n++) {
+          checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Grave, 0, false, ${action "`"});
+          checkRelease(kVK_ANSI_Grave, ${action "`"});
+        }
+        checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, false, ${action "'"});
       }
       assert(handleKeyboardEvent(NULL, kCGEventTapDisabledByTimeout, NULL, NULL) == NULL);
       assert(handleKeyboardEvent(NULL, kCGEventTapDisabledByUserInput, NULL, NULL) == NULL);
-      puts("PASS: input source switching, 10 supplemental symbols, native backtick and navigation, native symbols, shortcuts, key-up and private events");
+      puts("PASS: input source switching, configured punctuation, native navigation, native symbols, shortcuts, key-up and private events");
       return 0;
     }
     #endif
@@ -325,21 +643,22 @@ let
       if (!pinyinActive && !eventTap) return;
       bool trusted = AXIsProcessTrusted();
       if (eventTap && (!trusted || !CFMachPortIsValid(eventTap))) {
+        resetKeyboard();
         CGEventTapEnable(eventTap, false);
         CFMachPortInvalidate(eventTap);
         CFRelease(eventTap);
         eventTap = NULL;
       }
       if (eventTap) {
-        // 非拼音时保留端口但停用监听，定时检查不能将其误启用。
-        if (CGEventTapIsEnabled(eventTap) != pinyinActive)
-          CGEventTapEnable(eventTap, pinyinActive);
+        bool enabled = tapNeeded();
+        if (CGEventTapIsEnabled(eventTap) != enabled)
+          CGEventTapEnable(eventTap, enabled);
         return;
       }
       if (!trusted || !pinyinActive) return;
       eventTap = CGEventTapCreate(
         kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-        CGEventMaskBit(kCGEventKeyDown), handleKeyboardEvent, NULL);
+        keyboardMask(), handleKeyboardEvent, NULL);
       if (!eventTap) return;
       CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, eventTap, 0);
       if (!source) {
@@ -370,7 +689,7 @@ let
     }
     #endif
   '';
-  # 原创矢量图标使用路径和几何，不依赖系统字体或外部素材，保持模块可独立复制。
+  # 原创矢量图标使用路径和几何，不依赖系统字体或外部素材。
   iconSvg = pkgs.writeText "pinyin-ascii.svg" ''
     <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
       <defs>
@@ -450,6 +769,37 @@ in
   options.services.apple-pinyin-ascii-punctuation = {
     enable = lib.mkEnableOption "Apple 拼音原生半角标点与简体拼音 ASCII 补充转换";
     localSigning = lib.mkEnableOption "使用登录钥匙串中的专用身份签名并运行 PinyinASCII";
+    punctuation = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.enum (
+          symbols
+          ++ [
+            "["
+            "]"
+            "-"
+            "="
+          ]
+        )
+      );
+      default = import ./punctuation.nix;
+      apply =
+        mapping:
+        let
+          names = builtins.attrNames mapping;
+          unknown = lib.subtractLists (symbols ++ builtins.attrNames aliases) names;
+          groups = groupKeys names;
+          conflicts = lib.filter (keys: lib.length (lib.unique (map (key: mapping.${key}) keys)) > 1) (
+            lib.attrValues groups
+          );
+        in
+        if unknown != [ ] then
+          throw "PinyinASCII: 不支持或保留的键位：${lib.concatStringsSep " " unknown}"
+        else if conflicts != [ ] then
+          throw "PinyinASCII: 同一键位的目标必须一致：${lib.concatStringsSep " " (lib.flatten conflicts)}"
+        else
+          mapping;
+      description = "拼音标点键位到单个 ASCII 标点的映射，完整替换默认表。未列出的键透传。";
+    };
     package = lib.mkOption {
       type = lib.types.package;
       default = helper;

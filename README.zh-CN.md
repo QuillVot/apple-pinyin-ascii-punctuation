@@ -8,7 +8,7 @@
 
 PinyinASCII 的 Home Manager 模块，App 名为 `PinyinASCII.app`，命令为 `pinyin-ascii`。
 
-在 macOS 上组合使用 Apple 拼音原生半角标点设置和少量 ANSI 美式键位补充转换。完整 Home Manager 模块、C 源码、构建与测试均包含在单个文件 [`apple-pinyin-ascii-punctuation.nix`](apple-pinyin-ascii-punctuation.nix) 中。
+在 macOS 上结合系统半角标点和 ANSI 美式键位补充转换。程序和构建测试位于 [Home Manager 模块](apple-pinyin-ascii-punctuation.nix)，默认映射位于 [punctuation.nix](punctuation.nix)。
 
 Nix 使用锁定的 nixpkgs 工具链及其 SDK 编译 C 程序，无需个人 SDK 路径。PinyinASCII 通过 macOS 事件监听端口常驻运行，默认没有菜单栏图标。
 
@@ -17,22 +17,22 @@ App 图标为蓝色圆角方形，包含白色直引号和 A。SVG 源码内嵌�
 ## 转换规则与前提
 
 - 模块启用时，通过 Home Manager 的 `targets.darwin.defaults` 声明 Apple 拼音“使用半角标点”（`usesHalfwidthPunctuation = true`）。原生输入法负责其余标点和拼音组词。
-- 仅 Apple 简体拼音（`com.apple.inputmethod.SCIM.ITABC`）补充转换 10 个标点。程序在启动和输入源切换时更新状态，并每两秒校正一次，不读取组词范围或输入正文。仅简体拼音启用键盘监听，切换到 ABC、其他输入法或未知输入源时停用监听。
-- 反引号键保留原始事件，避免干扰 Telegram 代码块输入。实际字符由输入法决定。
+- 默认仅 Apple 简体拼音（`com.apple.inputmethod.SCIM.ITABC`）补充转换 11 个标点。程序在启动和输入源切换时更新状态，并每两秒校正一次，不读取组词范围或输入正文。切离简体拼音后，新按键原样通过。
+- 反引号、反斜杠、双引号使用目标英文键位输出，不切换实际大写锁定。其他目标保留原键码并写入 Unicode。
 - 无 Shift 的 `[`、`]`、`-`、`=` 始终保留原事件，保护 Apple 拼音候选翻页，需要作为文本输入时沿用原生处理。带 Shift 的 `{`、`}`、`_` 由程序补充，`+` 沿用原生处理。
-- Command、Option、Control、Fn 组合键、无 Shift 的数字键及所有抬键均原样通过。
-- 转换按下事件时，程序使用私有事件源新建键盘事件，保留物理键码、时间戳和重复值，写入 ASCII Unicode 字符并清除修饰键标志。
+- Command、Option、Control、Fn 组合键和无 Shift 数字键原样通过。替换事件保留时间戳和重复值。鼠标左键按下清除拼音长度估计，不读取坐标。
+- 仅当上述三个目标存在跨键映射时才监听抬键。成功改键后，重复和抬键沿用目标键码。切到 ABC 等输入源时，监听持续至最后一个已改键释放，否则立即停用。监听中断或失权时清空配对，未配对的抬键原样通过。
 - 需要字面 ASCII 输出时，请关闭目标应用的智能引号及其他标点替换；这些功能可能在输入处理之后再次修改文本。
 
 私有事件源的构造参考 [Tail Input](https://github.com/framecy/Tail-Input/blob/0a690ef8c88b79e7e49b745bdad37566e4dc0c80/Sources/TailInput/PunctuationService.swift#L150)。
 
-补充转换的字符为：
+默认补充转换的字符为：
 
 ```text
-$ ^ _ { } \ ' " < >
+$ ^ _ { } \ ' " < > `
 ```
 
-以下完整 ASCII 标点集用于逐键验证；反引号的实际输出取决于输入法，程序不会重写其中每个字符：
+以下完整 ASCII 标点集用于逐键验证；程序不会重写其中每个字符：
 
 ```text
 !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~
@@ -40,7 +40,7 @@ $ ^ _ { } \ ' " < >
 
 ## Home Manager 接入
 
-将单个模块复制到 Home Manager 配置旁并导入：
+将模块和同目录的 [punctuation.nix](punctuation.nix) 一起复制到 Home Manager 配置旁：
 
 ```nix
 {
@@ -48,6 +48,26 @@ $ ^ _ { } \ ' " < >
   services.apple-pinyin-ascii-punctuation.enable = true;
 }
 ```
+
+如需自定义，将默认标点表复制到自己的配置目录，设置 `services.apple-pinyin-ascii-punctuation.punctuation = import ./punctuation.nix;`。文件示例：
+
+```nix
+{
+  "，" = ",";
+  "。" = ".";
+  "“" = "\"";
+  "”" = "\"";
+  "·" = "`";
+}
+```
+
+左侧是美式键盘上对应的拼音标点键位，不是对输入正文做查找替换。右侧为单个 ASCII 标点。例如 `"，" = ";";` 把逗号键改为英文分号。左右引号共用按键，目标必须一致；`¥` 和 `￥` 也是同一键。普通 `[]-=` 保留给候选翻页。
+
+程序只统计连续的无修饰字母和分音符，不读取正文或候选窗口。估计仍在组词时，单引号原样通过，以支持 `xi'an`、`chang'an`。退格每次减一，删空后恢复标点映射，普通 `[]-=` 翻页保留计数。空格、数字选词、左键点击或切离拼音会清零。应用自行提交或一次删除多个字符时，估计可能与实际组词不同。
+
+估计组词期间，映射目标为 `$ ^ _ { } < >` 的按键交给系统处理，避免注入字符被吞。此规则也适用于普通键，如 `"，" = "$";`。需要指定的英文标点时，请先确认拼音。
+
+自定义表整体替换默认表，未列出的键由系统处理，`{ }` 关闭全部补充转换。修改后重新构建并激活 Home Manager。
 
 也可将本仓库作为本地 flake 输入，将示例路径替换为实际项目路径：
 
@@ -78,7 +98,13 @@ nix flake check --no-write-lock-file
 nix flake check --all-systems --no-build --no-write-lock-file
 ```
 
-第一条检查命令构建本机的 package、module 和 tools 检查。主程序构建测试 10 个补充映射、快捷键与翻页键放行、抬键放行及替换事件属性。工具检查编译工具并测试帮助参数，不打开输入探针界面或启动键盘监听。第二条命令仅求值声明的全部 Darwin 平台，不要求跨平台构建。两条检查命令都不会安装或激活 Home Manager 配置。
+第一条 `nix flake check` 命令在本机运行三项检查：
+
+- `package`：主程序构建时验证当前映射、快捷键与候选翻页键透传、抬键处理及替换事件属性。
+- `module`：仓库测试独立核对默认的 11 个按键组合各自的输出，并分别构建和测试自定义映射与空表。自定义映射用例验证跨键位的按下与抬起是否配对。
+- `tools`：编译工具并测试帮助参数，不打开输入探针界面或启动键盘监听。
+
+第二条 `nix flake check` 命令仅对声明的全部 Darwin 平台求值，不执行构建。两条检查命令都不会安装或激活 Home Manager 配置。
 
 这些检查不能证明真实应用接受替换事件、原生半角设置已生效，也不能代替候选导航和权限生命周期的交互验证。
 
@@ -140,6 +166,8 @@ open ./result/Applications/PinyinASCIIInputProbe.app
 2. 分别组词 `xi'an` 和 `chang'an`，确认单引号能正常分音，并产生正常拼音候选；另在没有组词时检查字面单引号和双引号。
 3. 展开候选窗口，分别单独检查 `]`、`[`、`-`、`=`。每次核对翻页前后同一编号位置的候选字是否变化；只看到发送日志或一组前进／返回，不能证明每个单键都翻页。使用实体 ANSI `=`（虚拟键码 24），不使用数字小键盘 `=`（键码 81）或意外附带 Shift 的自动化按键。
 4. 逐个检查带 Shift 的 `{`、`}`、`_`、`+`，并核对两种引号及其余补充符号。
+5. 输入 `ni`，候选未选时连按三次反引号，核对拼音原文后紧跟三个 U+0060。再输入 `ni` 并选词，确认可继续输入中文且大写锁定未变。
+6. 输入 `xia`，退格后输入 `'an`，检查分音；另在翻页后检查分音、删空后检查字面单引号。将问号映射到反引号，输入 `ni` 后不选词，按 Shift+Slash，确认上屏 `ni` 加 U+0060、组词结束。再核对长按、先松 Shift 和切到 ABC 再松键时，按下与抬起均为 Grave。开启探针日志后，对比 `keyDown` 和 `keyUp` 的 `keyCode`（Grave 为 50）。
 
 应用可能忽略事件中的 Unicode、按物理键码重新翻译字符，或继续应用自己的文字替换。定向合成按键与实体键的行为也可能不同；各目标应用中的分音、引号和候选导航仍应使用实体键验证，尤其是 Electron 应用。
 
@@ -147,6 +175,6 @@ open ./result/Applications/PinyinASCIIInputProbe.app
 
 ## 许可与参考
 
-[MIT](LICENSE)。单文件模块同时内嵌完整许可，便于独立复制和分发。
+[MIT](LICENSE)。模块同时内嵌完整许可，便于独立复制和分发。
 
 参考：[Apple 标点设置](https://support.apple.com/en-mo/guide/chinese-input-method/cim21aa5fa50/mac)、[Apple 候选窗口按键](https://support.apple.com/zh-hans/guide/chinese-input-method/cim12992/104/mac/27)、[CGEvent Unicode 行为](https://developer.apple.com/documentation/coregraphics/cgevent/keyboardsetunicodestring(stringlength:unicodestring:))、[Nix 官方手册](https://nix.dev/manual/nix/latest/)。

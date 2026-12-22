@@ -8,7 +8,7 @@
 
 Home Manager module for PinyinASCII (`PinyinASCII.app`, command `pinyin-ascii`).
 
-Combines Apple Pinyin's native halfwidth punctuation setting with a small ANSI US punctuation supplement on macOS. The complete Home Manager module, including its C source, build and tests, lives in [`apple-pinyin-ascii-punctuation.nix`](apple-pinyin-ascii-punctuation.nix).
+On macOS, this combines native halfwidth punctuation with ANSI US key mappings. See the [Home Manager module](apple-pinyin-ascii-punctuation.nix) and [default mappings](punctuation.nix).
 
 Nix compiles the C program with the SDK supplied by the pinned nixpkgs toolchain; no personal SDK path is needed. PinyinASCII runs as a native background program with a macOS event tap and no menu bar item by default.
 
@@ -17,22 +17,22 @@ The app icon pairs a white A and straight quote on a blue rounded square. Its SV
 ## Behavior and requirements
 
 - When enabled, the module declares Apple Pinyin's **Use Halfwidth Punctuation** setting (`usesHalfwidthPunctuation = true`) through Home Manager's `targets.darwin.defaults`. Native handling remains responsible for the other punctuation and for Pinyin composition.
-- Only Apple Simplified Pinyin (`com.apple.inputmethod.SCIM.ITABC`) receives the ten supplemental characters. The app checks the input source at startup, on source changes and every two seconds, without reading composition or text. The keyboard tap is enabled only for Simplified Pinyin and disabled for ABC, other sources and unknown sources.
-- Backticks pass through unchanged for Telegram code blocks. Output depends on the input source.
+- By default, only Apple Simplified Pinyin (`com.apple.inputmethod.SCIM.ITABC`) receives the eleven supplemental characters. The app checks the input source at startup, on source changes and every two seconds, without reading composition or text. New key presses pass through after leaving Simplified Pinyin.
+- Backtick, backslash and double quote use the target English key position without toggling Caps Lock. Other targets retain the original key code and supply Unicode.
 - Unshifted `[`, `]`, `-` and `=` always keep their original events, preserving Apple Pinyin's candidate navigation. Native input handling supplies their text when appropriate. Shifted `{`, `}` and `_` are supplemented; `+` uses native handling.
-- Command, Option, Control and Fn combinations, unshifted number keys and every key-up event pass through unchanged.
-- For a converted key down, the program creates a fresh keyboard event from a private event source, retains the physical key code, timestamp and repeat value, supplies the ASCII Unicode character and clears modifier flags.
+- Command, Option, Control and Fn combinations and unshifted number keys pass through. Replacements preserve timestamps and repeat values. A left click clears the spelling length estimate without reading coordinates.
+- Only cross-key mappings to those three layout targets enable key-up monitoring. Repeats and releases follow the successfully mapped key code. Switching to ABC or another source disables the tap immediately unless mapped keys are still held, in which case it stays active until the last release. Tap interruption or permission loss clears pairings. Unmatched releases pass through.
 - Disable the target application's smart quotes and other punctuation replacements when literal ASCII output is required; they can change text after input processing.
 
 The private-source event construction follows the approach in [Tail Input](https://github.com/framecy/Tail-Input/blob/0a690ef8c88b79e7e49b745bdad37566e4dc0c80/Sources/TailInput/PunctuationService.swift#L150).
 
-The supplemental characters are:
+The default supplemental characters are:
 
 ```text
-$ ^ _ { } \ ' " < >
+$ ^ _ { } \ ' " < > `
 ```
 
-Use this full ASCII punctuation set as an interactive checklist. Backtick output depends on the input source; the converter does not rewrite every character:
+Use this full ASCII punctuation set as an interactive checklist. The converter does not rewrite every character:
 
 ```text
 !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~
@@ -40,7 +40,7 @@ Use this full ASCII punctuation set as an interactive checklist. Backtick output
 
 ## Home Manager
 
-Copy the single module next to your Home Manager configuration:
+Copy the module and [punctuation.nix](punctuation.nix) together next to your Home Manager configuration:
 
 ```nix
 {
@@ -48,6 +48,26 @@ Copy the single module next to your Home Manager configuration:
   services.apple-pinyin-ascii-punctuation.enable = true;
 }
 ```
+
+To customize, copy the default mapping into your configuration directory and set `services.apple-pinyin-ascii-punctuation.punctuation = import ./punctuation.nix;`. Example file:
+
+```nix
+{
+  "，" = ",";
+  "。" = ".";
+  "“" = "\"";
+  "”" = "\"";
+  "·" = "`";
+}
+```
+
+The source names a US ANSI key by its Pinyin punctuation, not text to search and replace. The target is one ASCII punctuation character. For example, `"，" = ";";` maps the comma key to a semicolon. Opening and closing quotes share a key and must agree, as must `¥` and `￥`. Unshifted `[]-=` are reserved for paging.
+
+The app counts unmodified letters and syllable separators without reading text or candidates. While this count is positive, the apostrophe passes through for `xi'an` and `chang'an`. Backspace subtracts one; zero restores punctuation mapping. Unshifted `[]-=` preserve the count. Space, number selection, a left click or leaving Pinyin resets it. Automatic commits or multi-character deletions can make the estimate inaccurate.
+
+While composing, keys mapped to `$ ^ _ { } < >` pass through because Apple Pinyin can swallow injected characters. This includes unshifted mappings such as `"，" = "$";`. Commit the spelling first for mapped output.
+
+A custom table replaces the default. Unlisted keys pass through; `{ }` disables supplemental conversions. Rebuild and activate Home Manager after edits.
 
 Alternatively, add your checkout as a local flake input, replacing the example path:
 
@@ -78,7 +98,13 @@ nix flake check --no-write-lock-file
 nix flake check --all-systems --no-build --no-write-lock-file
 ```
 
-The first check command builds the current system's package, module and tools checks. The package build tests the ten supplemental mappings, shortcut and navigation-key passthrough, key-up passthrough and replacement-event properties. The tools check builds the tools and tests their help arguments; it does not open the probe UI or start keyboard monitoring. The second command evaluates all declared Darwin systems without cross-building them. Neither command installs or activates a Home Manager configuration.
+The first `nix flake check` command runs three checks on the current system:
+
+- `package`: The app build tests the current mapping, shortcut and navigation-key passthrough, key-up handling and replacement-event properties.
+- `module`: The repository independently checks the expected output of all 11 default key combinations and builds and tests both a custom mapping with cross-key press/release pairs and an empty mapping.
+- `tools`: Builds the tools and tests their help arguments without opening the probe UI or starting keyboard monitoring.
+
+The second `nix flake check` command evaluates all declared Darwin systems without building them. Neither check command installs or activates a Home Manager configuration.
 
 These checks do not establish that real applications accept the replacement events, that native halfwidth punctuation is effective, or that candidate navigation and permissions work interactively.
 
@@ -140,6 +166,8 @@ Physical validation of the installed revision is required; the checklist below i
 2. Compose `xi'an` and `chang'an`. Confirm that the apostrophe separates syllables and both words still produce normal Pinyin candidates. Also check literal single and double quotes outside composition.
 3. Expand a candidate window and test each of `]`, `[`, `-` and `=` individually. For each key, compare the candidate at the same numbered position before and after; a dispatch log or a forward/back round trip alone does not prove that each key paged. Use the physical ANSI `=` key (virtual key 24), not keypad `=` (key 81) or automation that adds Shift.
 4. Check shifted `{`, `}`, `_` and `+` individually, together with both quotes and the remaining supplemental symbols.
+5. With `ni` pending, press grave three times. Expect literal `ni` followed by three U+0060 characters. Type `ni` again and select a Chinese candidate. Verify Caps Lock is unchanged.
+6. Type `xia`, backspace and enter `'an`. Check separation after paging and a literal apostrophe after deleting all letters. Map question mark to backtick. With `ni` pending, press Shift+Slash and verify that `ni` and U+0060 commit with no marked text left. Verify Grave on both press and release during repeat, when releasing Shift first and when switching to ABC before release. With probe logging enabled, compare the `keyCode` fields of `keyDown` and `keyUp` (Grave: 50).
 
 Applications may ignore event Unicode text, translate from the physical key code, or apply their own text replacements. Directed synthetic events can also behave differently from physical input. Verify separators, quotes and candidate navigation in each target application, especially Electron applications.
 
@@ -147,6 +175,6 @@ The converter assumes ANSI US physical key positions. Unshifted `[`, `]`, `-` an
 
 ## License and references
 
-[MIT](LICENSE). The single module also embeds the full license for copying and redistribution.
+[MIT](LICENSE). The module also embeds the full license for copying and redistribution.
 
 References: [Apple punctuation settings](https://support.apple.com/en-mo/guide/chinese-input-method/cim21aa5fa50/mac), [Apple candidate-window keys](https://support.apple.com/zh-hans/guide/chinese-input-method/cim12992/104/mac/27), [CGEvent Unicode behavior](https://developer.apple.com/documentation/coregraphics/cgevent/keyboardsetunicodestring(stringlength:unicodestring:)), [Nix manual](https://nix.dev/manual/nix/latest/).

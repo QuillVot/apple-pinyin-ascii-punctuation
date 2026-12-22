@@ -59,10 +59,16 @@ static NSString *plainText(id value) {
 @implementation ProbeView
 - (void)keyDown:(NSEvent *)event {
     record(@"keyDown", @{@"keyCode": @(event.keyCode),
+                         @"isARepeat": @(event.isARepeat),
                          @"flags": @(event.modifierFlags),
                          @"source": self.inputContext.selectedKeyboardInputSource ?: @"",
                          @"marked": @([self hasMarkedText])});
     [super keyDown:event];
+}
+
+- (void)keyUp:(NSEvent *)event {
+    record(@"keyUp", @{@"keyCode": @(event.keyCode)});
+    [super keyUp:event];
 }
 
 - (void)insertText:(id)value replacementRange:(NSRange)range {
