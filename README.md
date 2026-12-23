@@ -21,7 +21,7 @@ The app icon pairs a white A and straight quote on a blue rounded square. Its SV
 - Backtick, backslash and double quote use the target English key position without toggling Caps Lock. Other targets retain the original key code and supply Unicode.
 - Unshifted `[`, `]`, `-` and `=` always keep their original events, preserving Apple Pinyin's candidate navigation. Native input handling supplies their text when appropriate. Shifted `{`, `}` and `_` are supplemented; `+` uses native handling.
 - Command, Option, Control and Fn combinations and unshifted number keys pass through. Replacements preserve timestamps and repeat values. A left click clears the spelling length estimate without reading coordinates.
-- Only cross-key mappings to those three layout targets enable key-up monitoring. Repeats and releases follow the successfully mapped key code. Switching to ABC or another source disables the tap immediately unless mapped keys are still held, in which case it stays active until the last release. Tap interruption or permission loss clears pairings. Unmatched releases pass through.
+- Only cross-key mappings to those three layout targets enable key-up monitoring. Repeats and releases follow the successfully mapped key code. Switching to ABC or another source disables the tap immediately unless mapped keys are still held, in which case it stays active until the last release. A tap interruption or permission loss can hide a release, so pairing across an interruption is not guaranteed. The app clears pairings and passes unmatched releases through to avoid keeping the tap active after switching sources or remapping a later release. Adding Command, Option, Control or Fn suppresses only repeats of an already remapped cross-key press. Its release stays paired; other shortcuts pass through.
 - Disable the target application's smart quotes and other punctuation replacements when literal ASCII output is required; they can change text after input processing.
 
 The private-source event construction follows the approach in [Tail Input](https://github.com/framecy/Tail-Input/blob/0a690ef8c88b79e7e49b745bdad37566e4dc0c80/Sources/TailInput/PunctuationService.swift#L150).
@@ -63,11 +63,15 @@ To customize, copy the default mapping into your configuration directory and set
 
 The source names a US ANSI key by its Pinyin punctuation, not text to search and replace. The target is one ASCII punctuation character. For example, `"，" = ";";` maps the comma key to a semicolon. Opening and closing quotes share a key and must agree, as must `¥` and `￥`. Unshifted `[]-=` are reserved for paging.
 
-The app counts unmodified letters and syllable separators without reading text or candidates. While this count is positive, the apostrophe passes through for `xi'an` and `chang'an`. Backspace subtracts one; zero restores punctuation mapping. Unshifted `[]-=` preserve the count. Space, number selection, a left click or leaving Pinyin resets it. Automatic commits or multi-character deletions can make the estimate inaccurate.
+The app estimates spelling length without reading text or candidates. While this count is positive, the apostrophe passes through for `xi'an` and `chang'an`. Backspace subtracts one; zero restores punctuation mapping. Unshifted `[]-=` and plain arrow keys (including Fn and NumericPad flags) preserve the count. Space, number selection, a left click or leaving Pinyin resets it. Automatic commits or multi-character deletions can make the estimate inaccurate.
 
-While composing, keys mapped to `$ ^ _ { } < >` pass through because Apple Pinyin can swallow injected characters. This includes unshifted mappings such as `"，" = "$";`. Commit the spelling first for mapped output.
+In testing, pressing Left Arrow once after `xi` moved the cursor back one syllable to the start of the composition. Repeated backspaces there deleted nothing but still reduced the count to zero. The app does not read text and cannot infer the syllable cursor position from keystrokes alone. After pressing Right Arrow to return to the end, the apostrophe may no longer separate syllables. To type `xi'an`, enter `'an` directly after `xi`. If the cursor is at the start, move it back to the end before using Backspace.
 
-A custom table replaces the default. Unlisted keys pass through; `{ }` disables supplemental conversions. Rebuild and activate Home Manager after edits.
+In testing, pressing `-` after `xi` could append a hyphen, but pressing `-` after paging with `=` did not. The app always passes unshifted `[]-=` through without changing the count or guessing the candidate page. If a hyphen was appended, Backspace can therefore bring the estimate to zero while spelling is still active.
+
+While composing, keys mapped to `$ ^ _ { } < >` pass through because Apple Pinyin can swallow injected characters. This includes unshifted mappings such as `"，" = "$";`. Commit the spelling first for mapped output. During composition, each native Shift+Minus adds one underscore to the count; Backspace removes one. A custom target such as backtick still converts directly. The other six default protected combinations reset the count after passthrough.
+
+A custom table replaces the default. Unlisted keys pass through; `{ }` disables supplemental conversions. Rebuild and activate Home Manager after edits. With an empty table the generated program sleeps without checking Accessibility or creating a tap. Native halfwidth settings still apply. Custom packages launch as before.
 
 Alternatively, add your checkout as a local flake input, replacing the example path:
 
@@ -110,7 +114,7 @@ These checks do not establish that real applications accept the replacement even
 
 ## Permissions and service
 
-Grant PinyinASCII permission in System Settings → Privacy & Security → Accessibility, or the corresponding **Device Control and Data Access** page on macOS 27. The service reconnects automatically after permission is granted.
+For a nonempty mapping table, grant PinyinASCII permission in System Settings → Privacy & Security → Accessibility, or the corresponding **Device Control and Data Access** page on macOS 27. The service reconnects automatically after permission is granted.
 
 For a stable signing identity across rebuilds, add this alongside `enable = true` in your Home Manager configuration:
 
@@ -123,6 +127,18 @@ services.apple-pinyin-ascii-punctuation.localSigning = true;
 
 Activation reuses the existing app only if its identifier, signing certificate and build source match. It verifies the replacement before installing it. If installation fails, it attempts to restore the previous app. If restoration fails, the log reports the retained `old.app` path. Check `codesign -dr - ~/Applications/PinyinASCII.app` for an identifier and `certificate leaf` instead of a bare `cdhash`. Replacing the certificate may require fresh authorization. Disabling the option leaves the local app and keychain identity in place.
 
+If the existing `~/Applications/PinyinASCII.app` fails signature integrity or identifier verification, activation stops and leaves it in place. Check its origin, path and identifier. Once you confirm it is safe to replace, move it aside as a backup and reactivate Home Manager.
+
+If the signing identity check fails, open the **login** keychain in Keychain Access and search for `PinyinASCII Local Signing`. The script does not automatically delete or replace identities. A new identity is created only if the certificate search succeeds with no matches. A failed search stops activation and preserves the original error. Repeated fingerprints count once regardless of case. Any malformed matching fingerprint stops activation.
+
+- **No match:** Unlock the login keychain. Under **My Certificates**, expand the certificate and check for its matching private key. A certificate alone cannot sign.
+- **Multiple matches:** Compare certificate fingerprints to identify the original signing identity. Resolve duplicates manually before activating again. Do not delete certificates or keys based on the name alone.
+- **Malformed fingerprint:** Use the read-only command below to check for a 40-digit hexadecimal fingerprint in the second field of the matching row. If the output format differs, review the parser before changing any certificate.
+
+```sh
+/usr/bin/security find-identity -p codesigning "$HOME/Library/Keychains/login.keychain-db"
+```
+
 The Home Manager launchd label is `org.nix-community.home.pinyin-ascii`. Its log is `~/Library/Logs/pinyin-ascii.log` and contains lifecycle messages, not typed text.
 
 ```sh
@@ -130,13 +146,21 @@ launchctl print "gui/$(id -u)/org.nix-community.home.pinyin-ascii"
 tail -n 10 ~/Library/Logs/pinyin-ascii.log
 ```
 
-Select Apple Simplified Pinyin first. After an update, if the permission toggle is on but the current service never logs a new `PinyinASCII active` entry, check the macOS TCC logs. Use the recovery below only if they report `Failed to match existing code requirement` for `org.nixconfig.pinyin-ascii`: the saved grant may still refer to an older ad-hoc signature. Apple explains how code requirements identify an app in [TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html).
+If only the signing certificate changes, the same build may leave the launchd configuration unchanged. Compare the `pid` from `launchctl print` above before and after activation. If the old process is still running after successful activation, run the command below, then use `launchctl print` again to confirm the service is running with a new PID.
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/org.nix-community.home.pinyin-ascii"
+```
+
+With a nonempty mapping table, switch to Apple Simplified Pinyin first, then check whether the event tap for the current service PID is enabled. The service logs `PinyinASCII active` only when it creates a tap. Switching back to Simplified Pinyin and reusing an existing tap produces no new entry.
+
+If permission is on but the tap is still not enabled, check the macOS TCC logs. Use the recovery below only if they report `Failed to match existing code requirement` for `org.nixconfig.pinyin-ascii`: the saved grant may still refer to an older ad-hoc signature. Apple explains how code requirements identify an app in [TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html).
 
 ```sh
 tccutil reset Accessibility org.nixconfig.pinyin-ascii
 ```
 
-Confirm that the reset succeeds, then add and allow the **current installed** `PinyinASCII.app` again on the permission page. This resets only this app's Accessibility decision; it does not grant access. The service retries automatically. With Simplified Pinyin selected, confirm a new `PinyinASCII active` log entry and an enabled event tap for its PID before resuming tests. This recovery is for a confirmed signature mismatch, not a routine update step.
+Confirm that the reset succeeds, then add and allow the **current installed** `PinyinASCII.app` again on the permission page. This resets only this app's Accessibility decision; it does not grant access. The service retries automatically. Before resuming tests, switch to Apple Simplified Pinyin and confirm that the event tap for the current service PID is enabled. This recovery is for a confirmed signature mismatch, not a routine update step.
 
 Set `services.apple-pinyin-ascii-punctuation.enable = false;` and apply Home Manager to disable it.
 
@@ -168,6 +192,7 @@ Physical validation of the installed revision is required; the checklist below i
 4. Check shifted `{`, `}`, `_` and `+` individually, together with both quotes and the remaining supplemental symbols.
 5. With `ni` pending, press grave three times. Expect literal `ni` followed by three U+0060 characters. Type `ni` again and select a Chinese candidate. Verify Caps Lock is unchanged.
 6. Type `xia`, backspace and enter `'an`. Check separation after paging and a literal apostrophe after deleting all letters. Map question mark to backtick. With `ni` pending, press Shift+Slash and verify that `ni` and U+0060 commit with no marked text left. Verify Grave on both press and release during repeat, when releasing Shift first and when switching to ABC before release. With probe logging enabled, compare the `keyCode` fields of `keyDown` and `keyUp` (Grave: 50).
+7. After `xi`, test each arrow followed by a separator. Repeat with two Shift+Minus presses and two backspaces before the separator. In a Telegram draft, type three backticks, `sql`, a newline, `select 1;`, another newline and three closing backticks. Use a non-sending newline shortcut and inspect the actual characters.
 
 Applications may ignore event Unicode text, translate from the physical key code, or apply their own text replacements. Directed synthetic events can also behave differently from physical input. Verify separators, quotes and candidate navigation in each target application, especially Electron applications.
 

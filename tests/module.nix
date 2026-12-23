@@ -50,6 +50,8 @@ let
     "：" = "\"";
     "·" = "!";
     "，" = "$";
+    "——" = "`";
+    "‘" = "'";
   };
   empty = withMapping { };
   validMapping =
@@ -117,6 +119,8 @@ assert
     "：" = "\"";
     "·" = "!";
     "，" = "$";
+    "——" = "`";
+    "‘" = "'";
   };
 assert empty.punctuation == { };
 assert validMapping {
