@@ -277,7 +277,7 @@ let
       }
     }
 
-    /* 空表不监听；仅跨实体键的英文布局需要接收抬键。 */
+    /* 空表不监听；英文布局的同键和跨键都需要接收抬键。 */
     static CGEventMask keyboardMask(void) {
       CGEventMask mask = 0;
       for (unsigned key = 0; key < KEYCODE_COUNT; key++) {
@@ -285,7 +285,7 @@ let
           UniChar value = actions[key][shift];
           if (!value) continue;
           mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown);
-          if (outputLayout(key, value).key != key) return mask | CGEventMaskBit(kCGEventKeyUp);
+          if (outputLayout(key, value).flags) return mask | CGEventMaskBit(kCGEventKeyUp);
         }
       }
       return mask;
@@ -304,7 +304,7 @@ let
       #endif
       CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
       if (!source) return NULL;
-      CGEventRef result = CGEventCreateKeyboardEvent(source, layout.key, true);
+      CGEventRef result = CGEventCreateKeyboardEvent(source, layout.key, CGEventGetType(original) == kCGEventKeyDown);
       CFRelease(source);
       if (result) {
         if (layout.flags) {
@@ -321,6 +321,10 @@ let
     }
 
     static CFMachPortRef eventTap;
+    static CFRunLoopTimerRef retry;
+    /* 主动暂停前先标记，避免把系统回送的禁用通知当成异常。 */
+    static bool paused;
+    static bool interruptionReported;
     /* 输入源通知与按键回调在主运行循环处理，避免逐键查询输入法。 */
     static bool pinyinActive;
     /* 估算连续拼音长度（含分音符），不保存输入内容。 */
@@ -345,6 +349,39 @@ let
       if (!pinyinActive) spellingLength = 0;
     }
 
+    /* 新端口独立处理首次中断，复用旧端口时保留连续中断抑制。 */
+    static void beginTapLifecycle(void) {
+      paused = false;
+      interruptionReported = false;
+    }
+
+    static void pauseTap(void) {
+      paused = true;
+      if (eventTap) CGEventTapEnable(eventTap, false);
+    }
+
+    /* 只在主循环复核后操作端口。静默停用也可能漏掉抬键。 */
+    typedef enum { KeepTap, PauseTap, EnableTap, DropTap } TapAction;
+
+    static TapAction reconcileTap(bool trusted, bool valid, bool enabled) {
+      if (!trusted || !valid) {
+        resetKeyboard();
+        return DropTap;
+      }
+      if (!enabled && !paused) {
+        resetKeyboard();
+        if (!interruptionReported) fputs("PinyinASCII tap unexpectedly inactive\n", stderr);
+        interruptionReported = true;
+      }
+      if (!tapNeeded()) {
+        paused = true;
+        interruptionReported = false;
+        return enabled ? PauseTap : KeepTap;
+      }
+      paused = false;
+      return enabled ? KeepTap : EnableTap;
+    }
+
     #ifndef TEST
     static void updateEventTap(CFRunLoopTimerRef timer, void *context);
 
@@ -359,19 +396,24 @@ let
     }
     #endif
 
-    /* 首次按下创建失败时放行；配对抬键直接改键码，不依赖事件分配。 */
+    /* 首次按下创建失败时放行；已配对的布局事件创建失败时原地修正。 */
     static CGEventRef handleKeyboardEvent(CGEventTapProxy proxy, CGEventType type,
                                           CGEventRef event, void *context) {
       (void)proxy;
       (void)context;
       if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (paused && type == kCGEventTapDisabledByUserInput) return event;
         resetKeyboard();
-        fputs(type == kCGEventTapDisabledByTimeout ? "PinyinASCII tap timeout\n" :
-              "PinyinASCII tap disabled by user input\n", stderr);
-        if (pinyinActive && eventTap && CFMachPortIsValid(eventTap) && AXIsProcessTrusted())
-          CGEventTapEnable(eventTap, true);
+        /* 连续禁用只提前一次定时检查，收到正常事件后才允许再次提前。 */
+        if (!interruptionReported) {
+          fputs(type == kCGEventTapDisabledByTimeout ? "PinyinASCII tap timeout\n" :
+                "PinyinASCII tap disabled by user input\n", stderr);
+          interruptionReported = true;
+          if (retry) CFRunLoopTimerSetNextFireDate(retry, CFAbsoluteTimeGetCurrent());
+        }
         return event;
       }
+      interruptionReported = false;
       if (type == kCGEventLeftMouseDown) {
         spellingLength = 0;
         return event;
@@ -382,23 +424,26 @@ let
       bool repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat);
       CGEventFlags flags = CGEventGetFlags(event);
       if (held[key]) {
-        OutputLayout layout = outputLayout(key, held[key]);
-        if (type == kCGEventKeyDown && repeat) {
-          /* 已改键的重复不能变成没有原始按下的快捷键。 */
-          if (flags & shortcuts) return NULL;
-          /* 长按期间可能已开始新组词，实际输出标点时才清零。 */
-          spellingLength = 0;
-          CGEventRef repeated = eventWithSymbol(event, layout, held[key]);
-          if (repeated) return repeated;
+        UniChar target = held[key];
+        OutputLayout layout = outputLayout(key, target);
+        bool lockedRepeat = type == kCGEventKeyDown && repeat && layout.key != key;
+        if (type == kCGEventKeyUp || !repeat) {
+          /* 新按下也结束漏收抬键的旧配对。 */
+          held[key] = 0;
+          if (!tapNeeded()) pauseTap();
+        }
+        /* 同键重复继续走实时修饰键和输入源规则，不覆盖首次按下的配对。 */
+        if (lockedRepeat || type == kCGEventKeyUp) {
+          if (lockedRepeat) {
+            if (flags & shortcuts) return NULL;
+            spellingLength = 0;
+          }
+          CGEventRef paired = eventWithSymbol(event, layout, target);
+          if (paired) return paired;
           CGEventSetFlags(event, layout.flags);
           CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, layout.key);
           return event;
         }
-        /* 新一次非重复按下也结束旧配对，避免漏收抬键后误改下一次释放。 */
-        if (type == kCGEventKeyUp)
-          CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, layout.key);
-        held[key] = 0;
-        if (!tapNeeded() && eventTap) CGEventTapEnable(eventTap, false);
       }
       if (type == kCGEventKeyUp || !pinyinActive) return event;
       /* 方向键可自带 Fn 和 NumericPad；真正的组合键仍按快捷键处理。 */
@@ -436,7 +481,7 @@ let
         spellingLength++;
       else
         spellingLength = 0;
-      if (result && crossKey) held[key] = value;
+      if (result && !repeat && layout.flags) held[key] = value;
       return result ? result : event;
     }
 
@@ -464,7 +509,7 @@ let
         UniChar value = 0;
         UniCharCount length = 0;
         assert(result && result != original);
-        assert(CGEventGetType(result) == kCGEventKeyDown);
+        assert(CGEventGetType(result) == type);
         OutputLayout layout = expectedLayout(key, expected);
         assert(CGEventGetFlags(result) == layout.flags);
         if (!layout.flags) {
@@ -487,16 +532,9 @@ let
     }
 
     static void checkRelease(CGKeyCode key, UniChar value) {
-      CGKeyCode target = expectedLayout(key, value).key;
-      if (target == key) {
-        checkKeyEvent(kCGEventKeyUp, key, 0, false, 0);
-        return;
-      }
-      CGEventRef up = CGEventCreateKeyboardEvent(NULL, key, false);
-      assert(up && handleKeyboardEvent(NULL, kCGEventKeyUp, up, NULL) == up);
-      assert(CGEventGetIntegerValueField(up, kCGKeyboardEventKeycode) == target);
-      CFRelease(up);
-      checkKeyEvent(kCGEventKeyUp, key, 0, false, 0);
+      bool paired = expectedLayout(key, value).flags != 0;
+      checkKeyEvent(kCGEventKeyUp, key, 0, false, paired ? value : 0);
+      if (paired) checkKeyEvent(kCGEventKeyUp, key, 0, false, 0);
     }
 
     static void checkStroke(CGKeyCode key, CGEventFlags flags, UniChar expected) {
@@ -585,8 +623,9 @@ let
           assert(keyAction(key, flags) == expected);
           checkKeyEvent(kCGEventKeyDown, key, flags, false, expected);
           checkKeyEvent(kCGEventKeyDown, key, flags, true, expected);
-          if (key < KEYCODE_COUNT && held[key]) {
-            needsRelease = true;
+          OutputLayout layout = expectedLayout(key, expected);
+          if (layout.flags) needsRelease = true;
+          if (layout.key != key) {
             checkStroke(kVK_ANSI_X, 0, 0);
             assert(spellingLength == 1);
             checkKeyEvent(kCGEventKeyDown, key, flags, true, expected);
@@ -611,12 +650,42 @@ let
             assert(handleKeyboardEvent(NULL, kCGEventKeyDown, repeat, NULL) == repeat);
             failEventCreation = false;
             assert(!spellingLength);
-            OutputLayout layout = expectedLayout(key, expected);
             assert(CGEventGetFlags(repeat) == layout.flags);
             assert(CGEventGetIntegerValueField(repeat, kCGKeyboardEventKeycode) == layout.key);
             CFRelease(repeat);
           }
-          checkRelease(key, expected);
+          if (layout.flags && layout.key == key) {
+            for (unsigned i = 0; i < sizeof modifiers / sizeof *modifiers; i++)
+              checkKeyEvent(kCGEventKeyDown, key, flags | modifiers[i], true, 0);
+            selectInputSource(CFSTR("com.apple.keylayout.ABC"));
+            assert(tapNeeded());
+            checkKeyEvent(kCGEventKeyDown, key, flags, true, 0);
+            checkStroke(kVK_ANSI_A, 0, 0);
+            checkRelease(key, expected);
+            assert(!tapNeeded());
+            selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+          } else {
+            checkRelease(key, expected);
+          }
+          if (layout.flags) {
+            /* 首次失败后重复不能补建配对；抬键失败仍只释放一次。 */
+            failEventCreation = true;
+            checkKeyEvent(kCGEventKeyDown, key, flags, false, 0);
+            failEventCreation = false;
+            checkKeyEvent(kCGEventKeyDown, key, flags, true, layout.key == key ? expected : 0);
+            checkRelease(key, 0);
+            checkKeyEvent(kCGEventKeyDown, key, flags, false, expected);
+            CGEventRef up = CGEventCreateKeyboardEvent(NULL, key, false);
+            assert(up);
+            CGEventSetFlags(up, 0);
+            failEventCreation = true;
+            assert(handleKeyboardEvent(NULL, kCGEventKeyUp, up, NULL) == up);
+            failEventCreation = false;
+            assert(CGEventGetFlags(up) == layout.flags);
+            assert(CGEventGetIntegerValueField(up, kCGKeyboardEventKeycode) == layout.key);
+            CFRelease(up);
+            checkRelease(key, 0);
+          }
           for (unsigned i = 0; i < sizeof modifiers / sizeof *modifiers; i++) {
             checkKeyEvent(kCGEventKeyDown, key, flags | modifiers[i], false, 0);
             checkKeyEvent(kCGEventKeyUp, key, flags | modifiers[i], false, 0);
@@ -683,6 +752,9 @@ let
         assert(!spellingLength);
         checkStroke(kVK_ANSI_Quote, 0, 0x27);
       }
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, kCGEventFlagMaskShift, false, '"');
+      checkKeyEvent(kCGEventKeyDown, kVK_ANSI_Quote, 0, true, 0x27);
+      checkRelease(kVK_ANSI_Quote, '"');
       /* Telegram SQL 围栏：仅验证按键事件序列，不发送到应用或验证上屏结果。 */
       CGKeyCode sql[] = { kVK_ANSI_S, kVK_ANSI_Q, kVK_ANSI_L, kVK_Return,
                           kVK_ANSI_S, kVK_ANSI_E, kVK_ANSI_L, kVK_ANSI_E, kVK_ANSI_C, kVK_ANSI_T,
@@ -747,8 +819,47 @@ let
         }
         checkStroke(kVK_ANSI_Quote, 0, ${action "'"});
       }
+      assert(reconcileTap(true, true, true) == KeepTap);
       assert(handleKeyboardEvent(NULL, kCGEventTapDisabledByTimeout, NULL, NULL) == NULL);
+      assert(interruptionReported);
+      handleKeyboardEvent(NULL, kCGEventLeftMouseDown, NULL, NULL);
+      assert(!interruptionReported);
+      held[kVK_ANSI_Slash] = '`';
+      spellingLength = 2;
       assert(handleKeyboardEvent(NULL, kCGEventTapDisabledByUserInput, NULL, NULL) == NULL);
+      assert(interruptionReported && !spellingLength && !held[kVK_ANSI_Slash]);
+      /* 禁用后实际已切到 ABC：不按旧拼音缓存重开；主动暂停通知不触发恢复。 */
+      selectInputSource(CFSTR("com.apple.keylayout.ABC"));
+      assert(reconcileTap(true, true, false) == KeepTap && paused);
+      handleKeyboardEvent(NULL, kCGEventTapDisabledByUserInput, NULL, NULL);
+      assert(!interruptionReported);
+      selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      assert(reconcileTap(true, true, false) == EnableTap && !paused);
+      assert(reconcileTap(true, true, true) == KeepTap);
+      spellingLength = 2;
+      held[kVK_ANSI_Slash] = '`';
+      assert(reconcileTap(true, true, false) == EnableTap);
+      assert(!spellingLength && !held[kVK_ANSI_Slash]);
+      held[kVK_ANSI_Slash] = '`';
+      selectInputSource(CFSTR("com.apple.keylayout.ABC"));
+      assert(reconcileTap(true, true, true) == KeepTap && tapNeeded());
+      assert(reconcileTap(true, true, false) == KeepTap && !tapNeeded());
+      selectInputSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"));
+      /* 失权或端口失效后重建，首个正常事件到达前再次禁用也须触发复核。 */
+      for (int lostTrust = 0; lostTrust <= 1; lostTrust++) {
+        handleKeyboardEvent(NULL, kCGEventTapDisabledByTimeout, NULL, NULL);
+        assert(interruptionReported);
+        assert(reconcileTap(!lostTrust, lostTrust, false) == DropTap);
+        if (lostTrust) pauseTap();
+        beginTapLifecycle();
+        assert(!paused && !interruptionReported);
+        handleKeyboardEvent(NULL, kCGEventTapDisabledByUserInput, NULL, NULL);
+        assert(interruptionReported);
+        assert(reconcileTap(true, true, false) == EnableTap && interruptionReported);
+        handleKeyboardEvent(NULL, kCGEventLeftMouseDown, NULL, NULL);
+      }
+      selectInputSource(NULL);
+      assert(reconcileTap(true, true, true) == PauseTap);
       puts("PASS: input source switching, configured punctuation, native navigation, native symbols, shortcuts, key-up and private events");
       return 0;
     }
@@ -765,18 +876,20 @@ let
       if (input) CFRelease(input);
       if (!pinyinActive && !eventTap) return;
       bool trusted = AXIsProcessTrusted();
-      if (eventTap && (!trusted || !CFMachPortIsValid(eventTap))) {
-        resetKeyboard();
-        CGEventTapEnable(eventTap, false);
-        CFMachPortInvalidate(eventTap);
-        CFRelease(eventTap);
-        eventTap = NULL;
-      }
       if (eventTap) {
-        bool enabled = tapNeeded();
-        if (CGEventTapIsEnabled(eventTap) != enabled)
-          CGEventTapEnable(eventTap, enabled);
-        return;
+        bool valid = CFMachPortIsValid(eventTap);
+        TapAction action = reconcileTap(trusted, valid, valid && CGEventTapIsEnabled(eventTap));
+        switch (action) {
+          case KeepTap: return;
+          case PauseTap: pauseTap(); return;
+          case EnableTap: CGEventTapEnable(eventTap, true); return;
+          case DropTap:
+            if (valid) pauseTap();
+            CFMachPortInvalidate(eventTap);
+            CFRelease(eventTap);
+            eventTap = NULL;
+            break;
+        }
       }
       if (!trusted || !pinyinActive) return;
       eventTap = CGEventTapCreate(
@@ -789,6 +902,7 @@ let
         eventTap = NULL;
         return;
       }
+      beginTapLifecycle();
       CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
       CFRelease(source);
       fputs("PinyinASCII active; input text is never logged.\n", stderr);
@@ -807,7 +921,7 @@ let
         CFNotificationSuspensionBehaviorDeliverImmediately);
       updateEventTap(NULL, NULL);
       // 每两秒校正输入源并检查权限和端口，授予权限后不必重新启动程序。
-      CFRunLoopTimerRef retry = CFRunLoopTimerCreate(
+      retry = CFRunLoopTimerCreate(
         NULL, CFAbsoluteTimeGetCurrent() + 2, 2, 0, 0, updateEventTap, NULL);
       CFRunLoopAddTimer(CFRunLoopGetCurrent(), retry, kCFRunLoopCommonModes);
       CFRelease(retry);
